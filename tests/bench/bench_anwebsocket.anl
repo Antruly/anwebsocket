@@ -7,7 +7,9 @@
   (import "../../src/frame.anl"
     (only fp_ok parse_frame encode_frame append_frame_range write_frame_range_at))
   (import "../../src/mask.anl"
-    (only mask_copy pat_handle_new mask_pattern_set mask_inplace_pat))
+    (only mask_copy pat_handle_new mask_pattern_set mask_inplace_pat
+          mask_inplace_pat_gap0 mask_inplace_pat_gap16 mask_inplace_pat_aligned
+          mask_buf_align mask_inplace_fast))
   (import "../../src/utf8val.anl" (only valid validate_range))
   (import "../../src/deflate.anl"
     (only zlib_deflate_new zlib_deflate_free zlib_inflate_new zlib_inflate_free
@@ -61,25 +63,40 @@
       (set i (add i (const u64 1)))))
     (return h))
 
+  ;; Dispatch to the prepared alignment-specialised in-place mask path.  The
+  ;; base pointer alignment is queried once per buffer before the timed loop.
+  (fn mask_step
+    (inline)
+    (params (buf_h i64) (off u64) (n u64) (pat string) (bm u64))
+    (ret bool)
+    (effects alloc)
+    (if (and (eq bm (const u64 16)) (eq (band off (const u64 31)) (const u64 0)))
+      (do (return (call mask_inplace_pat_gap16 buf_h off n pat)))
+      (do))
+    (if (and (eq bm (const u64 0)) (eq (band off (const u64 31)) (const u64 0)))
+      (do (return (call mask_inplace_pat_gap0 buf_h off n pat)))
+      (do))
+    (return (call mask_inplace_pat_aligned buf_h off n pat bm)))
+
   ;; 0/1: in-place mask/unmask over a ring of slots buffers.  The key pattern
   ;; is prepared once (like uWS passing a constant mask to each call).
   (fn bench_mask_inplace
     (inline)
-    (params (buf_h i64) (n u64) (slots u64) (pat string) (iters u64))
+    (params (buf_h i64) (n u64) (slots u64) (pat string) (iters u64) (bm u64))
     (ret u64)
     (effects io alloc)
     (let chk (const u64 0))
     (let w (shr iters (const u64 3)))
     (let wi (const u64 0))
     (while (lt wi w) (do
-      (let okw (call mask_inplace_pat buf_h
-                  (mul (band wi (sub slots (const u64 1))) n) n pat))
+      (let okw (call mask_step buf_h
+                  (mul (band wi (sub slots (const u64 1))) n) n pat bm))
       (set wi (add wi (const u64 1)))))
     (let t0 (time.monotonic_ns))
     (let i (const u64 0))
     (while (lt i iters) (do
       (let off (mul (band i (sub slots (const u64 1))) n))
-      (let ok2 (call mask_inplace_pat buf_h off n pat))
+      (let ok2 (call mask_step buf_h off n pat bm))
       (set i (add i (const u64 1)))))
     (let t1 (time.monotonic_ns))
     (set chk (cast wrap u64 (bytes.get_u8 buf_h (const u64 0) (const u32 0))))
@@ -94,7 +111,8 @@
     (let template (call make_bytes (mul n slots) (const bool false) (const u64 5)))
     (let buf_h (bytes.new (add (str.len template) (const u64 16))))
     (let okf (bytes.append_str buf_h template))
-    (let ns (call bench_mask_inplace buf_h n slots "ABCD" iters))
+    (let bm (call mask_buf_align buf_h))
+    (let ns (call bench_mask_inplace buf_h n slots "ABCD" iters bm))
     (call print_entry idx iters ns)
     (bytes.free buf_h)
     (return (const unit)))
@@ -215,8 +233,8 @@
   ;; validate -> append an unmasked text frame into a reused output buffer.
   (fn echo_one
     (inline)
-    (params (ring_h i64) (ring_len u64) (slot u64) (flen u64)
-            (out_h i64) (pat_h i64))
+    (params (ring_h i64) (ring_len u64) (slot u64) (flen u64) (n u64)
+            (out_h i64) (pat_h i64) (bm_out u64))
     (ret u64)
     (effects alloc)
     (let off (mul slot flen))
@@ -229,19 +247,24 @@
     (let ffin (get fr fin))
     (let fop (get fr opcode))
     (drop fr)
-    (let wr (call write_frame_range_at out_h (const u64 0) fop ffin (const bool false)
+    ;; The outgoing unmasked frame header is 4 bytes shorter than the masked
+    ;; input frame; write it at a small offset so the payload starts on a
+    ;; 32-byte boundary for the reused output buffer.
+    (let hlen (sub (sub flen plen) (const u64 4)))
+    (let dst (band (sub (const u64 32) (band (add bm_out hlen) (const u64 31)))
+                   (const u64 31)))
+    (let wr (call write_frame_range_at out_h dst fop ffin (const bool false)
               ring_h poff plen (const bool false) (const u32 0) pat_h))
-    (let hlen (sub wr plen))
-    (let pat (call mask_pattern_set pat_h mk (const u32 0)))
-    (let okx (call mask_inplace_pat out_h hlen plen pat))
-    (let view (bytes.as_string out_h hlen plen))
+    (let po (add dst hlen))
+    (let okx (call mask_inplace_fast out_h po plen mk (const u32 0) pat_h bm_out))
+    (let view (bytes.as_string out_h po plen))
     (let okv (call valid view))
     (if okv (do (return (add wr (const u64 1)))) (do))
     (return wr))
 
   (fn bench_echo
-    (params (ring_h i64) (ring_len u64) (flen u64)
-            (slots u64) (out_h i64) (pat_h i64) (iters u64))
+    (params (ring_h i64) (ring_len u64) (flen u64) (n u64)
+            (slots u64) (out_h i64) (pat_h i64) (iters u64) (bm_out u64))
     (ret u64)
     (effects io alloc)
     (let chk (const u64 0))
@@ -249,14 +272,14 @@
     (let warm (add (shr iters (const u64 3)) (const u64 1)))
     (while (lt idx warm) (do
       (let slot (band idx (sub slots (const u64 1))))
-      (let r1 (call echo_one ring_h ring_len slot flen out_h pat_h))
+      (let r1 (call echo_one ring_h ring_len slot flen n out_h pat_h bm_out))
       (set chk (bxor chk r1))
       (set idx (add idx (const u64 1)))))
     (let t0 (time.monotonic_ns))
     (let i (const u64 0))
     (while (lt i iters) (do
       (let slot2 (band idx (sub slots (const u64 1))))
-      (let r2 (call echo_one ring_h ring_len slot2 flen out_h pat_h))
+      (let r2 (call echo_one ring_h ring_len slot2 flen n out_h pat_h bm_out))
       (set chk (bxor chk r2))
       (set idx (add idx (const u64 1)))
       (set i (add i (const u64 1)))))
@@ -279,7 +302,8 @@
     (let out_h (bytes.new (add out_len (const u64 16))))
     (let okz (bytes.append_str out_h filler))
     (let pat_h (call pat_handle_new))
-    (let ns (call bench_echo ring_h ring_len flen slots out_h pat_h iters))
+    (let bm_out (call mask_buf_align out_h))
+    (let ns (call bench_echo ring_h ring_len flen n slots out_h pat_h iters bm_out))
     (call print_entry idx iters ns)
     (bytes.free pat_h)
     (bytes.free out_h)
@@ -291,7 +315,7 @@
   (fn frag_one
     (inline)
     (params (ring_h i64) (ring_len u64) (slot u64) (stream_len u64)
-            (msg_h i64) (pat_h i64))
+            (msg_h i64) (pat_h i64) (bm_msg u64))
     (ret u64)
     (effects alloc)
     (let pos (mul slot stream_len))
@@ -309,28 +333,31 @@
       (let v (bytes.as_string ring_h poff plen))
       (let okc (bytes.copy_from_str msg_h moff v (const u64 0) plen))
       (let pat (call mask_pattern_set pat_h mk (const u32 0)))
-      (let okx (call mask_inplace_pat msg_h moff plen pat))
+      (let okx (if (and (eq bm_msg (const u64 0))
+                         (eq (band moff (const u64 31)) (const u64 0)))
+        (call mask_inplace_pat_gap0 msg_h moff plen pat)
+        (call mask_inplace_pat_aligned msg_h moff plen pat bm_msg)))
       (set moff (add moff plen))
       (set pos nxt)))
     (return moff))
 
   (fn bench_frag
     (params (ring_h i64) (ring_len u64) (stream_len u64)
-            (slots u64) (msg_h i64) (pat_h i64) (iters u64))
+            (slots u64) (msg_h i64) (pat_h i64) (iters u64) (bm_msg u64))
     (ret u64)
     (effects io alloc)
     (let chk (const u64 0))
     (let idx (const u64 0))
     (while (lt idx (const u64 30)) (do
       (let slot0 (band idx (sub slots (const u64 1))))
-      (let r1 (call frag_one ring_h ring_len slot0 stream_len msg_h pat_h))
+      (let r1 (call frag_one ring_h ring_len slot0 stream_len msg_h pat_h bm_msg))
       (set chk (bxor chk r1))
       (set idx (add idx (const u64 1)))))
     (let t0 (time.monotonic_ns))
     (let i (const u64 0))
     (while (lt i iters) (do
       (let slot1 (band idx (sub slots (const u64 1))))
-      (let r2 (call frag_one ring_h ring_len slot1 stream_len msg_h pat_h))
+      (let r2 (call frag_one ring_h ring_len slot1 stream_len msg_h pat_h bm_msg))
       (set chk (bxor chk r2))
       (set idx (add idx (const u64 1)))
       (set i (add i (const u64 1)))))
@@ -363,7 +390,8 @@
     (let msg_h (bytes.new (const u64 70128)))
     (let okz (bytes.append_str msg_h filler))
     (let pat_h (call pat_handle_new))
-    (let ns (call bench_frag ring_h ring_len stream_len slots msg_h pat_h iters))
+    (let bm_msg (call mask_buf_align msg_h))
+    (let ns (call bench_frag ring_h ring_len stream_len slots msg_h pat_h iters bm_msg))
     (call print_entry (const u64 7) iters ns)
     (bytes.free pat_h)
     (bytes.free msg_h)
