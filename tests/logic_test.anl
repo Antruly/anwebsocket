@@ -19,7 +19,9 @@
   (import "../src/mask.anl"
     (only key_from_bytes key_from_header mask_copy mask_copy_vec4 mask_copy_simd32
           mask_copy_phase pat_handle_new mask_pattern_set mask_inplace
-          mask_inplace_pat mask_copy_pat))
+          mask_inplace_pat mask_copy_pat mask_buf_align mask_inplace_pat_aligned
+          mask_inplace_pat_fast mask_inplace_pat_gap0 mask_inplace_pat_gap16
+          mask_inplace_fast))
   (import "../src/frame.anl"
     (only parse_frame parse_frame_bytes peek_frame_header encode_frame
           append_frame_range write_frame_range_at
@@ -696,6 +698,108 @@
     (bytes.free ph)
     (return (const unit)))
 
+  (fn test_mask_aligned
+    (params)
+    (ret unit)
+    (effects alloc abort)
+    ;; Exercise the aligned fast paths on both 16-byte-aligned prefixes and
+    ;; exact 32-byte alignment, with odd offsets and lengths covering scalar
+    ;; prefix/tail spans.  Each variant must match the safe bytes.xor_pattern.
+    (let mk (call key_from_bytes (const u32 55) (const u32 250) (const u32 33) (const u32 61)))
+    (let ph (call pat_handle_new))
+    (let pat (call mask_pattern_set ph mk (const u32 0)))
+    (let h1 (bytes.new (const u64 1200)))
+    (let ok0 (bytes.append_str h1 (str.repeat "0123456789abcdef" (const u64 64))))
+    (let ok1 (bytes.append_str h1 (str.repeat "." (const u64 176))))
+    (let bm (call mask_buf_align h1))
+    (call assert_true (or (eq bm (const u64 0)) (eq bm (const u64 16))))
+    ;; Offsets aligned to 32 bytes (gap0) and 16 bytes before a boundary
+    ;; (gap16), plus arbitrary offsets/lengths.
+    (let o0 (band (sub (const u64 32) bm) (const u64 31)))
+    (let o16 (band (sub (const u64 48) bm) (const u64 31)))
+    (let h2 (bytes.new (const u64 1200)))
+    (let ok2 (bytes.append_range h2 (bytes.as_string h1 (const u64 0) (bytes.len h1))
+               (const u64 0) (bytes.len h1)))
+    (let ok3 (call mask_inplace_pat h1 o0 (const u64 1024) pat))
+    (let ok4 (bytes.xor_pattern h2 o0 (const u64 1024) pat))
+    (call assert_eq_string (bytes.to_string h1) (bytes.to_string h2))
+    ;; gap16 path (1024 bytes after a 16-byte prefix, 16-byte tail).
+    (let ok5 (call mask_inplace_pat_gap16 h1 o16 (const u64 1024) pat))
+    (let ok6 (bytes.xor_pattern h2 o16 (const u64 1024) pat))
+    (call assert_eq_string (bytes.to_string h1) (bytes.to_string h2))
+    ;; gap0 path.
+    (let ok7 (call mask_inplace_pat_gap0 h1 o0 (const u64 1024) pat))
+    (let ok8 (bytes.xor_pattern h2 o0 (const u64 1024) pat))
+    (call assert_eq_string (bytes.to_string h1) (bytes.to_string h2))
+    ;; Cached-alignment and prepared variants.
+    (let ok9 (call mask_inplace_pat_aligned h1 (add o0 (const u64 32))
+               (const u64 997) pat bm))
+    (let ok10 (bytes.xor_pattern h2 (add o0 (const u64 32))
+               (const u64 997) pat))
+    (call assert_eq_string (bytes.to_string h1) (bytes.to_string h2))
+    (let ok11 (call mask_inplace_pat_fast h1 (const u64 3)
+               (const u64 1088) pat bm))
+    (let ok12 (bytes.xor_pattern h2 (const u64 3)
+               (const u64 1088) pat))
+    (call assert_eq_string (bytes.to_string h1) (bytes.to_string h2))
+    ;; Phase-aware large unmask with a rotated key matches mask_copy_phase.
+    (let big (bytes.new (const u64 256)))
+    (let bigs (call mask_copy_phase (str.repeat "abcdefgh" (const u64 32))
+               (const u64 0) (const u64 256) mk (const u32 2)))
+    (let ok13 (bytes.append_str big bigs))
+    (let bmb (call mask_buf_align big))
+    (let ok14 (call mask_inplace_fast big (const u64 3) (const u64 221)
+               mk (const u32 2) ph bmb))
+    (let exp (call mask_copy_phase bigs (const u64 3) (const u64 221) mk (const u32 2)))
+    (call assert_eq_string (bytes.slice_to_string big (const u64 3) (const u64 221)) exp)
+    ;; Bounds errors return false and leave the buffer untouched.
+    (let n1 (bytes.len h1))
+    (let bad1 (call mask_inplace_pat h1 (const u64 10) (sub n1 (const u64 9)) pat))
+    (call assert_eq_bool bad1 (const bool false))
+    (let bad2 (call mask_inplace_pat h1 (const u64 0) n1 pat))
+    (call assert_eq_bool bad2 (const bool true))
+    (let bad3 (call mask_inplace_pat (const i64 0) (const u64 0) (const u64 0) pat))
+    (call assert_eq_bool bad3 (const bool false))
+    (let bad4 (call mask_inplace_pat h1 (const u64 0) (const u64 0) pat))
+    (call assert_eq_bool bad4 (const bool true))
+    (bytes.free big)
+    (bytes.free h2)
+    (bytes.free h1)
+    (bytes.free ph)
+    (return (const unit)))
+
+  (fn test_deflate_buf
+    (params)
+    (ret unit)
+    (effects alloc abort)
+    (let dc (call zlib_deflate_new (const u32 15) (const i32 -1)))
+    (let ic (call zlib_inflate_new (const u32 15)))
+    (let din (bytes.new (const u64 128)))
+    (let payload "reusable deflate fallback path testing with more bytes than capacity")
+    (let okin (bytes.append_str din payload))
+    (let cout (bytes.new (const u64 256)))
+    (let clen (call deflate_into dc din cout))
+    (call assert_true (gt clen (const u64 0)))
+    ;; Output capacity intentionally smaller than the decompressed message:
+    ;; inflate_into must hit the context-buffer fallback, reserve and copy.
+    (let small (bytes.new (const u64 8)))
+    (let dlen (call inflate_into ic cout small (const u64 1024)))
+    (call assert_eq_u64 dlen (str.len payload))
+    (call assert_eq_string (bytes.slice_to_string small (const u64 0) dlen) payload)
+    ;; Direct single-call path with enough capacity.
+    (let large (bytes.new (const u64 256)))
+    (let clen2 (call deflate_into dc din cout))
+    (let dlen2 (call inflate_into ic cout large (const u64 1024)))
+    (call assert_eq_u64 dlen2 (str.len payload))
+    (call assert_eq_string (bytes.slice_to_string large (const u64 0) dlen2) payload)
+    (call zlib_deflate_free dc)
+    (call zlib_inflate_free ic)
+    (bytes.free din)
+    (bytes.free cout)
+    (bytes.free small)
+    (bytes.free large)
+    (return (const unit)))
+
   (fn main
     (params)
     (ret u32)
@@ -711,6 +815,8 @@
     (println "test_handshake_apply") (call test_handshake_apply)
     (println "test_limits") (call test_limits)
     (println "test_inplace") (call test_inplace)
+    (println "test_mask_aligned") (call test_mask_aligned)
+    (println "test_deflate_buf") (call test_deflate_buf)
     (println "logic_test: ok")
     (return (const u32 0)))
 )
