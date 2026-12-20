@@ -1,0 +1,54 @@
+(uvb 1
+  (id anwebsocket)
+  (target "x86_64-unknown-linux-gnu")
+  (c-abi sysv-amd64-v1)
+  (library (runtime-name "libcrypto.so.3") (link-name "crypto"))
+  (functions
+    (fn sha1
+      (symbol "anws_sha1")
+      (params (in_h c-int64) (out_h c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn deflate_new
+      (symbol "anws_deflate_new")
+      (params (window_bits c-int64) (level c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn deflate_msg
+      (symbol "anws_deflate_msg")
+      (params (ctx c-int64) (in_h c-int64) (out_h c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn deflate_free
+      (symbol "anws_deflate_free")
+      (params (ctx c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn inflate_new
+      (symbol "anws_inflate_new")
+      (params (window_bits c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn inflate_msg
+      (symbol "anws_inflate_msg")
+      (params (ctx c-int64) (in_h c-int64) (max_out c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn inflate_copy
+      (symbol "anws_inflate_copy")
+      (params (ctx c-int64) (out_h c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn inflate_free
+      (symbol "anws_inflate_free")
+      (params (ctx c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))))

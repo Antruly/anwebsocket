@@ -1,0 +1,60 @@
+(anl 1
+  (module anwebsocket.crypto)
+
+  ;; SHA-1 is provided by OpenSSL through the small C bridge (ffi/), and
+  ;; Base64 by the AnLang standard library.  No hash function is implemented
+  ;; in this repository.
+
+  (import "codec.anl" (only base64_encode base64_decode_or))
+
+  (fn sha1_raw
+    (params (data string))
+    (ret string)
+    (effects alloc)
+    (let n (str.len data))
+    (let in (bytes.new (add n (const u64 1))))
+    (let a (bytes.append_str in data))
+    (let out (bytes.new (const u64 32)))
+    (let ok (unsafe (call.extern anwebsocket sha1 in out)))
+    (bytes.free in)
+    (if (eq ok (const i64 0)) (do
+      (bytes.free out)
+      (return ""))
+      (do))
+    (let res (bytes.take_string out))
+    (bytes.free out)
+    (return res))
+
+  (fn sha1_base64
+    (params (data string))
+    (ret string)
+    (effects alloc)
+    (return (call base64_encode (call sha1_raw data))))
+
+  (fn accept_key
+    (params (key string))
+    (ret string)
+    (effects alloc)
+    (return (call sha1_base64 (str.concat key (call ws_guid)))))
+
+  ;; import ws_guid is not possible from model without an import; keep this
+  ;; module self-contained by using the literal GUID below.
+  (fn ws_guid
+    (params)
+    (ret string)
+    (effects)
+    (return "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+
+  ;; Strictly decode a standard Base64 WebSocket key and require 16 bytes.
+  (fn key_valid
+    (params (key string))
+    (ret bool)
+    (effects alloc)
+    (if (ne (str.len key) (const u64 24)) (do (return (const bool false))) (do))
+    (if (eq (str.byte_at key (const u64 22)) (const u8 61)) (do) (do (return (const bool false))))
+    (if (eq (str.byte_at key (const u64 23)) (const u8 61)) (do) (do (return (const bool false))))
+    (let bad "\u{0001}anws-invalid-b64")
+    (let dec (call base64_decode_or key bad))
+    (let ok (and (eq (str.len dec) (const u64 16)) (not (str.eq dec bad))))
+    (return ok))
+)

@@ -1,0 +1,129 @@
+(anl 1
+  (module anwebsocket.deflate)
+
+  ;; permessage-deflate (RFC 7692) support built on raw zlib DEFLATE streams
+  ;; provided by the C bridge ffi/anwebsocket_bridge.c.  Contexts are opaque
+  ;; i64 handles owned by this module and stored in conn state.
+
+  (type struct inflate_result
+    (field ok bool)
+    (field data string))
+
+  (fn zlib_deflate_new
+    (params (window_bits u32) (level i32))
+    (ret i64)
+    (effects alloc)
+    (return (unsafe (call.extern anwebsocket deflate_new (cast wrap i64 window_bits) (cast wrap i64 level)))))
+
+  (fn zlib_deflate_free
+    (params (ctx i64))
+    (ret unit)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket deflate_free ctx)))
+    (return (const unit)))
+
+  (fn zlib_inflate_new
+    (params (window_bits u32))
+    (ret i64)
+    (effects alloc)
+    (return (unsafe (call.extern anwebsocket inflate_new (cast wrap i64 window_bits)))))
+
+  (fn zlib_inflate_free
+    (params (ctx i64))
+    (ret unit)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket inflate_free ctx)))
+    (return (const unit)))
+
+  ;; Compress one message and return raw DEFLATE bytes with the RFC 7692
+  ;; 00 00 ff ff sync-flush tail stripped.  Empty string on failure.
+  (fn compress_message
+    (params (ctx i64) (data string))
+    (ret string)
+    (effects alloc)
+    (let n (str.len data))
+    (let in_h (bytes.new (add n (const u64 1))))
+    (let a (bytes.append_str in_h data))
+    (let cap (add (add n (shr n (const u64 3))) (const u64 256)))
+    (let out_h (bytes.new cap))
+    (let r (unsafe (call.extern anwebsocket deflate_msg ctx in_h out_h)))
+    (bytes.free in_h)
+    (if (lt r (const i64 0)) (do
+      (bytes.free out_h)
+      (return ""))
+      (do))
+    (if (eq r (const i64 0)) (do
+      (bytes.free out_h)
+      ;; An empty message after a previous Z_SYNC_FLUSH in a
+      ;; context-takeover stream legitimately produces zero bytes.
+      (return ""))
+      (do))
+    (if (lt r (const i64 4)) (do
+      (bytes.free out_h)
+      (return ""))
+      (do))
+    (let produced (cast wrap u64 r))
+    (let res (bytes.to_string out_h))
+    (bytes.free out_h)
+    ;; Strip the 00 00 ff ff tail emitted by Z_SYNC_FLUSH.
+    (let keep (sub produced (const u64 4)))
+    (if (gt keep (str.len res)) (do (set keep (str.len res))) (do))
+    (return (str.slice res (const u64 0) keep)))
+
+  ;; Inflate one message.  `data` is the frame payload without the sync-flush
+  ;; tail; the tail is appended here.  Output is bounded by max_out.
+  (fn decompress_message
+    (params (ctx i64) (data string) (max_out u64))
+    (ret inflate_result)
+    (effects alloc)
+    (let n (str.len data))
+    (let in_h (bytes.new (add n (const u64 8))))
+    (let a (bytes.append_str in_h data))
+    (let b0 (bytes.append_u8 in_h (const u32 0)))
+    (let b1 (bytes.append_u8 in_h (const u32 0)))
+    (let b2 (bytes.append_u8 in_h (const u32 255)))
+    (let b3 (bytes.append_u8 in_h (const u32 255)))
+    (let r (unsafe (call.extern anwebsocket inflate_msg ctx in_h (cast wrap i64 max_out))))
+    (bytes.free in_h)
+    (if (lt r (const i64 0)) (do
+      (return (make inflate_result (field ok (const bool false)) (field data ""))))
+      (do))
+    (let out_n (cast wrap u64 r))
+    (let out_h (bytes.new (add out_n (const u64 1))))
+    (let cp (unsafe (call.extern anwebsocket inflate_copy ctx out_h)))
+    (if (lt cp (const i64 0)) (do
+      (bytes.free out_h)
+      (return (make inflate_result (field ok (const bool false)) (field data ""))))
+      (do))
+    (let res (bytes.take_string out_h))
+    (bytes.free out_h)
+    (return (make inflate_result (field ok (const bool true)) (field data res))))
+
+  ;; Message-mode convenience helpers that create/free a fresh context per
+  ;; message (equivalent to no_context_takeover) for callers that do not need
+  ;; a persistent stream.
+  (fn compress_once
+    (params (data string) (window_bits u32))
+    (ret string)
+    (effects alloc)
+    (let ctx (call zlib_deflate_new window_bits (const i32 -1)))
+    (if (eq ctx (const i64 0)) (do (return "")) (do))
+    (let out (call compress_message ctx data))
+    (call zlib_deflate_free ctx)
+    (return out))
+
+  (fn decompress_once
+    (params (data string) (window_bits u32) (max_out u64))
+    (ret inflate_result)
+    (effects alloc)
+    (let ctx (call zlib_inflate_new window_bits))
+    (if (eq ctx (const i64 0)) (do
+      (return (make inflate_result (field ok (const bool false)) (field data ""))))
+      (do))
+    (let r (call decompress_message ctx data max_out))
+    (call zlib_inflate_free ctx)
+    (let ok (get r ok))
+    (let d (get r data))
+    (drop r)
+    (return (make inflate_result (field ok ok) (field data d))))
+)
