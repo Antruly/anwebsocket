@@ -1,0 +1,284 @@
+# anwebsocket
+
+A pure-AnLang, **sans-IO WebSocket (RFC 6455) protocol layer** with optional
+**permessage-deflate (RFC 7692)**, designed to be embedded in a caller's I/O
+loop. It does **not** open sockets, run a TCP stack, manage an event loop, or
+provide a server; callers feed received bytes and transmit produced bytes.
+
+- Handshake parsing and generation on both server and client sides (HTTP/1.1
+  Upgrade, `Sec-WebSocket-Accept`, subprotocol selection, extension
+  negotiation, 101/400/405/426/431 responses, client response verification).
+- RFC 6455 frame codec: FIN/RSV/opcode checks, 7/16/64-bit lengths with
+  minimal-encoding enforcement, masking direction rules, control-frame limits,
+  fragmentation and reassembly, zero-copy unmasked payload spans, configurable
+  `max_frame`/`max_message`.
+- Incremental, fail-fast UTF-8 validation across fragments and partial frames
+  with a `u8x32` SIMD ASCII fast path.
+- Close handling: code/reason parsing, valid/sendable code rules, empty/1-byte
+  payload rules, auto close replies, ping→pong, pong consumption, post-close
+  state handling.
+- RFC 7692 permessage-deflate negotiation and raw DEFLATE streams with
+  context-takeover/no-context-takeover semantics and bounded inflation.
+- Handle-based, closure-free AnLang API with a pinned zero-copy event queue.
+- SHA-1 via OpenSSL EVP and Base64 via `std.codec`; DEFLATE via zlib through a
+  small bridge (`ffi/`). No hash or compression algorithm is hand-written.
+
+## Repository layout
+
+```text
+src/
+  model.anl      constants, options, result/event/frame types
+  crypto.anl     accept-key derivation (OpenSSL SHA-1 + std.codec Base64)
+  utf8val.anl    streaming UTF-8 validator (SIMD ASCII + range DFA)
+  mask.anl       masking/unmasking (u32-vector path, SIMD comparison path)
+  frame.anl      frame header/payload parse, encode, close payloads
+  deflate.anl    RFC 7692 raw DEFLATE/INFLATE wrappers
+  handshake.anl  server/client Upgrade handshake and extension negotiation
+  conn.anl       connection state machine, event queue, send/receive API
+  main.anl       line-oriented test/diagnostic CLI
+ffi/             OpenSSL SHA-1 + zlib bridge and .uvb/ABI bindings
+tests/           logic_test.anl, Python vector/Autobahn/compression/split/fuzz suites
+tests/bench/     uWS WebSocketProtocol harness, AnLang benchmark, driver
+docs/            COMPLIANCE.md, BENCHMARKS.md
+```
+
+## Quick start
+
+Requirements: the AnLang toolchain (`anlangc` + stdlib), `clang`/`clang++`,
+OpenSSL and zlib development libraries, GNU Make and Python 3. The Makefile
+defaults to the workspace snapshot and can be overridden:
+
+```sh
+make check                 # ffi-check every source module and test
+make build                 # build/anwebsocket + build/logic_test (--cpu native)
+make test                  # logic + vectors + Autobahn port + compression + split + fuzz
+make build-bench           # build/bench_uws, build/bench_anwebsocket(+_baseline)
+make bench                 # REPEATS=3 ROUNDS=15 alternating benchmark
+```
+
+```make
+ANLANGC ?= /home/zwy/projects/wsrpc-refs/toolchain/anlangc
+ANLANG_STD ?= /home/zwy/projects/wsrpc-refs/toolchain/std
+CPU ?= native
+UWS_DIR ?= /home/zwy/projects/wsrpc-refs/uwebsockets
+AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
+```
+
+`scripts/build_anl.sh` runs `anlangc ffi-emit-llvm` with
+`ffi/x86_64-linux.uvabi` and `ffi/anwebsocket.uvb`, compiles
+`ffi/anwebsocket_bridge.c`, and links clang + `libanlangrt.a` (probed next to
+`anlangc`, `build/libanlangrt.a`, or `/home/zwy/projects/AnLangCode/build/`).
+Set `RUNTIME_LIB=/path/to/libanlangrt.a` to override.
+
+## API overview
+
+All protocol state is handle-based (`i64` handles); there are no closures or
+callbacks. Sources live in [`src/`](src).
+
+### Handshake
+
+```lisp
+(import "handshake.anl"
+  (only handshake_server handshake_server_opts handshake_client_request
+        handshake_client_parse_opts))
+(import "model.anl" (only ws_server_opts ws_client_opts))
+
+;; Server: parse an HTTP Upgrade request and build the 101 response.
+(let opts (make ws_server_opts
+  (field subprotocol "chat")
+  (field enable_deflate (const bool true))
+  (field no_context_takeover (const bool true))
+  (field server_max_window_bits (const u32 15))
+  (field client_max_window_bits (const u32 15))
+  (field max_header_bytes (const u64 65536))))
+(let hs (call handshake_server_opts request_bytes opts))
+;; (get hs ok) (get hs response) (get hs accept) (get hs protocol)
+;; (get hs deflate) (get hs server_no_context_takeover) (get hs extensions)
+;; (get hs http_status) (get hs err); (drop hs)
+```
+
+`handshake_server(request_bytes)` uses default options (no subprotocol, no
+extensions). On errors the result carries `http_status` (400/405/426/431) and a
+ready-to-send `response` string.
+
+```lisp
+;; Client: build the request, then verify the server's 101 response.
+(let req (call handshake_client_request key_b64 client_opts))
+;; (get req response) is the HTTP request bytes.
+(let hs (call handshake_client_parse_opts response_bytes key_b64 client_opts2))
+;; Checks 101, Upgrade/Connection tokens, Sec-WebSocket-Accept, subprotocol and
+;; extension response; result fields mirror the server result.
+```
+
+`accept_key(key)` returns `Base64(SHA1(key + GUID))` (RFC 6455 example:
+`dGhlIHNhbXBsZSBub25jZQ==` → `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`).
+
+### Connection API
+
+```lisp
+(import "conn.anl"
+  (only ws_conn_new ws_conn_apply_handshake ws_recv ws_next_event ws_has_event
+        ws_send_text ws_send_binary ws_send_ping ws_send_pong ws_send_close
+        ws_send_text_frag ws_flush ws_conn_free))
+(import "model.anl" (only ws_options options_default))
+
+(let opts (make ws_options
+  (field max_frame (const u64 16777216))
+  (field max_message (const u64 67108864))
+  (field allow_non_minimal (const bool false))
+  (field auto_pong (const bool true))
+  (field auto_close_reply (const bool true))
+  (field permessage_deflate (const bool false))
+  (field client_no_context_takeover (const bool false))
+  (field server_no_context_takeover (const bool false))
+  (field client_max_window_bits (const u32 15))
+  (field server_max_window_bits (const u32 15))
+  (field auto_fragment_size (const u64 0))
+  (field mask_seed (const u32 1))
+  (field validate_utf8 (const bool true))))
+(let h (call ws_conn_new (const u32 0) opts))  ;; 0 = server, 1 = client
+
+;; Feed any chunking of bytes; incomplete frames are buffered internally.
+(let consumed (call ws_recv h bytes off len))
+(while (call ws_has_event h) (do
+  (let ev (call ws_next_event h))
+  ;; (get ev kind) (get ev opcode) (get ev code) (get ev flags)
+  ;; (get ev payload) (get ev reason)
+  (drop ev)))
+
+;; Produce frames (client role masks automatically; server role does not).
+(let wire (call ws_send_text h "hello"))
+(let pong (call ws_send_ping h "probe"))
+(let bin  (call ws_send_binary h payload))
+(let close_frame (call ws_send_close h (const u32 1000) "bye"))
+
+;; Auto pong/close replies queued while receiving:
+(let replies (call ws_flush h))
+(call ws_conn_free h)
+```
+
+`ws_conn_apply_handshake(h, hs)` copies negotiated permessage-deflate
+parameters (enabled flag, no-context flags, window bits) from a handshake
+result into a connection created with `ws_options`; `ws_conn_new` already maps
+the option fields by role, so either path is valid.
+
+### Events, state and errors
+
+| Event kind | Value | Fields |
+| --- | ---: | --- |
+| `ev_message_start` | 1 | `opcode` (1 text, 2 binary), `flags` compressed bit |
+| `ev_fragment` | 2 | `opcode` of message, `flags` FIN/compressed, `payload` |
+| `ev_message_complete` | 3 | `opcode`, `payload` (zero-copy for unmasked single frames) |
+| `ev_ping` | 4 | `payload` |
+| `ev_pong` | 5 | `payload` |
+| `ev_close` | 6 | `code`, `reason` |
+| `ev_error` | 7 | `code` = `err_*` identifier |
+
+Connection states: `st_open(0)`, `st_close_sent(1)`, `st_closed(2)`,
+`st_failed(3)` (query with `ws_conn_state`). Protocol errors map to close codes
+via `error_close_code`: `1002` protocol, `1007` invalid payload/UTF-8/deflate,
+`1009` frame/message too big.
+
+Messages are emitted as `ev_message_start`, one `ev_fragment` per frame, and
+`ev_message_complete` on the final fragment. Fragmented text is validated
+incrementally; an invalid byte emits `ev_error` before any event for the
+offending frame (partial-frame fail-fast is supported for chunks inside a
+single frame as well). Close processing queues `ev_close` and, when
+`auto_close_reply` is enabled, puts a close reply in the outbox; frames after
+close are ignored. Auto pong replies are queued in the outbox and retrieved
+with `ws_flush` / `ws_take_out`.
+
+### Frame, UTF-8, masking and deflate helpers
+
+These modules are usable directly:
+
+- `frame.anl`: `parse_frame(data, off, end, role, allow_rsv1, allow_non_minimal,
+  max_frame) -> ws_frame` (`status`: 0 need more, 1 ok, 2 error),
+  `peek_frame_header(...)`, `encode_frame(op, fin, rsv1, payload, masked, key)`,
+  `parse_close_payload`, `encode_close_payload`, `close_code_valid`,
+  `close_code_sendable`.
+- `utf8val.anl`: `state_new`, `feed_bytes(data, off, len, state)`,
+  `state_finish`, `valid`, `validate_range`.
+- `mask.anl`: `key_from_header`, `key_from_bytes`, `mask_copy`,
+  `mask_copy_phase`, `mask_copy_vec4`, `mask_copy_simd32`.
+- `deflate.anl`: `zlib_deflate_new/free`, `zlib_inflate_new/free`,
+  `compress_message`, `decompress_message`, `compress_once`, `decompress_once`.
+
+## Test CLI
+
+`build/anwebsocket` reads newline-separated commands from stdin and prints
+line-oriented results (hex for binary values):
+
+```text
+accept dGhlIHNhbXBsZSBub25jZQ==
+utf8 68656c6c6f
+hs-server <request_hex> [subproto=<hex>] [deflate=1] [noctx=1] [swb=15] [cwb=15]
+hs-req key=<b64> [host=<hex>] [target=<hex>] [protocols=<hex>] [deflate=1] ...
+hs-resp key=<b64> resp=<hex> [protocols=<hex>] [deflate=1] ...
+open <slot 0|1> <role 0|1> [max_frame=..] [max_message=..] [nonminimal=1]
+     [auto_pong=0] [auto_close=0] [deflate=1] [cnc=1] [snc=1] [cwb=9] [swb=9]
+     [frag=1300] [seed=1] [utf8=0]
+recv <slot> <hex>
+events <slot>             # EV k op code flags payload reason ... END
+state <slot>              # STATE n
+flush <slot>              # OUT <hex>
+send-text <slot> <hex>    # FRAME <hex>
+send-binary <slot> <hex>
+send-text-frag <slot> <hex> <chunk>
+send-ping <slot> <hex>
+send-pong <slot> <hex>
+send-close <slot> code=<n> reason=<hex>
+free <slot>
+```
+
+## Tests and compliance
+
+Latest local run (`make build` and the Python suites):
+
+| Suite | Result |
+| --- | --- |
+| `build/logic_test` | ok (AnLang API, UTF-8, mask variants, frame, handshake, conn, deflate, limits) |
+| `tests/vectors_test.py` | 161 passed, 0 failed |
+| `tests/autobahn_test.py` | 160 passed, 0 failed (115 named Autobahn 1.x–10.x cases ported) |
+| `tests/compression_test.py` | 12 passed, 0 failed (RFC 7692) |
+| `tests/split_test.py` | 10 passed, 0 failed (5187 split sessions) |
+| `tests/fuzz_test.py` | 7 checks passed, 0 failed (2330 random/mutated/valid streams) |
+
+See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for RFC clause mapping, Autobahn
+coverage details, negotiation semantics and known limitations (including the
+upstream Autobahn runner not being executed here).
+
+## Benchmarks (summary)
+
+Measured with `REPEATS=3 ROUNDS=15 ./tests/bench/run_bench.sh` on an Intel Core
+Ultra 5 125H, `taskset -c 0`, median / min ns per operation. Full methodology,
+fairness notes and bottleneck analysis are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+| Workload | uWS median/min | anwebsocket native median/min | native throughput | native / uWS |
+| --- | ---: | ---: | ---: | ---: |
+| mask_unmask_1k | 10.460 / 6.343 ns | 970.560 / 853.266 ns | 1055.1 MB/s | 0.01x |
+| mask_unmask_64k | 1453.048 / 1293.392 ns | 59660.300 / 52918.558 ns | 1098.5 MB/s | 0.02x |
+| frame_parse_small | 8.270 / 7.260 ns/frame | 6.844 / 5.948 ns/frame | 6.84 ns/frame | 1.21x |
+| text_utf8_1k | 51.046 / 45.379 ns | 74.194 / 64.588 ns | 13801.6 MB/s | 0.69x |
+| text_utf8_64k | 2679.765 / 2072.738 ns | 3663.872 / 3177.932 ns | 17887.1 MB/s | 0.73x |
+| echo_roundtrip_1k | 73.209 / 64.227 ns | 1750.701 / 1528.221 ns | 584.9 MB/s | 0.04x |
+| echo_roundtrip_64k | 6490.154 / 5681.619 ns | 101114.962 / 87337.163 ns | 648.1 MB/s | 0.06x |
+| fragment_reassembly_64k | 6803.021 / 5886.717 ns | 81465.369 / 71913.594 ns | 804.5 MB/s | 0.08x |
+| permessage_deflate_4k | 16364.955 / 14353.427 ns | 18613.640 / 16499.827 ns | 220.1 MB/s | 0.88x |
+
+Stage 1/2 performance targets are **not met** in this round. Masking, echo and
+fragmentation are limited by AnLang's immutable strings and the lack of a
+mutable byte-store primitive (callgrind: ~9.2 instructions per masked byte in
+`mask_copy`, 80% of program instructions); UTF-8 validation is 0.69–0.73× and
+raw deflate is 0.88× of the uWS/zlib baselines. The gap and useful compiler
+primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+## Contributing and licence
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), [GOVERNANCE.md](GOVERNANCE.md),
+[SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md),
+[DISCLAIMER.md](DISCLAIMER.md), [AGENTS.md](AGENTS.md),
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and [CHANGELOG.md](CHANGELOG.md).
+
+MIT License, Copyright (c) 2026 zhuweiye. See [LICENSE](LICENSE).

@@ -1,0 +1,266 @@
+# anwebsocket
+
+纯 AnLang 实现的 **sans-IO WebSocket（RFC 6455）协议层**，可选支持
+**permessage-deflate（RFC 7692）**，用于嵌入调用方自己的 I/O 循环。本库
+**不做** socket / TCP / IO / 事件循环 / 服务器：调用方喂入收到的字节，并发送
+协议层产出的字节。
+
+- 服务端与客户端 HTTP Upgrade 握手解析/生成（HTTP/1.1 Upgrade、
+  `Sec-WebSocket-Accept`、子协议选择、扩展协商、101/400/405/426/431 响应、客户端
+  响应校验）。
+- RFC 6455 帧编解码：FIN/RSV/操作码校验、7/16/64 位长度与最短编码检查、掩码方向
+  约束、控制帧限制、分片与重组、未掩码载荷零拷贝 span 视图、可配置
+  `max_frame`/`max_message`。
+- 跨分片、跨 TCP 切分及帧内部分载荷的增量、快速失败 UTF-8 校验（`u8x32` SIMD
+  ASCII 快路径 + 范围 DFA 慢路径）。
+- Close 处理：状态码/原因解析、可发送/合法状态码规则、空/1 字节载荷规则、自动
+  回 close、ping→pong、pong 消费、close 后状态处理。
+- RFC 7692 permessage-deflate 协商与原始 DEFLATE 流，支持上下文 takeover /
+  no-context-takeover 语义以及解压输出上限。
+- 句柄式、无闭包的 AnLang API，带 pinned 零拷贝事件队列。
+- SHA-1 通过 OpenSSL EVP，Base64 通过 `std.codec`，DEFLATE 通过 zlib 与小型 FFI
+  桥接层（`ffi/`）；不手写哈希或压缩算法。
+
+## 仓库结构
+
+```text
+src/
+  model.anl      常量、选项、结果/事件/帧类型
+  crypto.anl     accept key（OpenSSL SHA-1 + std.codec Base64）
+  utf8val.anl    流式 UTF-8 校验（SIMD ASCII + 范围 DFA）
+  mask.anl       掩码/去掩码（u32 向量批处理路径、SIMD 对照路径）
+  frame.anl      帧头/载荷解析、编码、close 载荷
+  deflate.anl    RFC 7692 原始 DEFLATE/INFLATE 包装
+  handshake.anl  服务端/客户端 Upgrade 握手与扩展协商
+  conn.anl       连接状态机、事件队列、收发 API
+  main.anl       行式测试/诊断 CLI
+ffi/             OpenSSL SHA-1 + zlib 桥接与 .uvb/ABI 绑定
+tests/           logic_test.anl 与 Python 向量/Autobahn/压缩/split/fuzz 测试
+tests/bench/     uWS WebSocketProtocol 基准、AnLang 基准与驱动
+docs/            COMPLIANCE.md、BENCHMARKS.md
+```
+
+## 快速开始
+
+依赖：AnLang 工具链（`anlangc` + 标准库）、`clang`/`clang++`、OpenSSL 与 zlib
+开发库、GNU Make、Python 3。Makefile 默认指向工作区快照，可覆盖：
+
+```sh
+make check                 # 对所有源码模块与测试执行 ffi-check
+make build                 # build/anwebsocket + build/logic_test（--cpu native）
+make test                  # logic + vectors + Autobahn 移植 + 压缩 + split + fuzz
+make build-bench           # build/bench_uws、build/bench_anwebsocket(+_baseline)
+make bench                 # REPEATS=3 ROUNDS=15 交替基准
+```
+
+```make
+ANLANGC ?= /home/zwy/projects/wsrpc-refs/toolchain/anlangc
+ANLANG_STD ?= /home/zwy/projects/wsrpc-refs/toolchain/std
+CPU ?= native
+UWS_DIR ?= /home/zwy/projects/wsrpc-refs/uwebsockets
+AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
+```
+
+`scripts/build_anl.sh` 使用 `anlangc ffi-emit-llvm` 与
+`ffi/x86_64-linux.uvabi`、`ffi/anwebsocket.uvb`，编译
+`ffi/anwebsocket_bridge.c`，再用 clang 链接 `libanlangrt.a`（依次探测 `anlangc`
+同目录、`build/libanlangrt.a`、`/home/zwy/projects/AnLangCode/build/`）。可用
+`RUNTIME_LIB=/path/to/libanlangrt.a` 显式指定。
+
+## API 概览
+
+协议状态全部使用 `i64` 句柄，不使用闭包/回调。源码位于 [`src/`](src)。
+
+### 握手
+
+```lisp
+(import "handshake.anl"
+  (only handshake_server handshake_server_opts handshake_client_request
+        handshake_client_parse_opts))
+(import "model.anl" (only ws_server_opts ws_client_opts))
+
+;; 服务端：解析 HTTP Upgrade 请求并生成 101 响应。
+(let opts (make ws_server_opts
+  (field subprotocol "chat")
+  (field enable_deflate (const bool true))
+  (field no_context_takeover (const bool true))
+  (field server_max_window_bits (const u32 15))
+  (field client_max_window_bits (const u32 15))
+  (field max_header_bytes (const u64 65536))))
+(let hs (call handshake_server_opts request_bytes opts))
+;; (get hs ok) (get hs response) (get hs accept) (get hs protocol)
+;; (get hs deflate) (get hs server_no_context_takeover) (get hs extensions)
+;; (get hs http_status) (get hs err); (drop hs)
+```
+
+`handshake_server(request_bytes)` 使用默认选项（不选子协议、不启用扩展）。
+出错时结果包含 `http_status`（400/405/426/431）与可直接发送的 `response`。
+
+```lisp
+;; 客户端：生成请求并校验服务器 101 响应。
+(let req (call handshake_client_request key_b64 client_opts))
+;; (get req response) 为 HTTP 请求字节。
+(let hs (call handshake_client_parse_opts response_bytes key_b64 client_opts2))
+;; 校验 101、Upgrade/Connection token、Sec-WebSocket-Accept、子协议与扩展响应。
+```
+
+`accept_key(key)` 返回 `Base64(SHA1(key + GUID))`（RFC 6455 示例：
+`dGhlIHNhbXBsZSBub25jZQ==` → `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`）。
+
+### 连接 API
+
+```lisp
+(import "conn.anl"
+  (only ws_conn_new ws_conn_apply_handshake ws_recv ws_next_event ws_has_event
+        ws_send_text ws_send_binary ws_send_ping ws_send_pong ws_send_close
+        ws_send_text_frag ws_flush ws_conn_free))
+(import "model.anl" (only ws_options options_default))
+
+(let opts (make ws_options
+  (field max_frame (const u64 16777216))
+  (field max_message (const u64 67108864))
+  (field allow_non_minimal (const bool false))
+  (field auto_pong (const bool true))
+  (field auto_close_reply (const bool true))
+  (field permessage_deflate (const bool false))
+  (field client_no_context_takeover (const bool false))
+  (field server_no_context_takeover (const bool false))
+  (field client_max_window_bits (const u32 15))
+  (field server_max_window_bits (const u32 15))
+  (field auto_fragment_size (const u64 0))
+  (field mask_seed (const u32 1))
+  (field validate_utf8 (const bool true))))
+(let h (call ws_conn_new (const u32 0) opts))  ;; 0 服务端，1 客户端
+
+;; 任意切分喂入字节；不完整帧会在内部缓冲。
+(let consumed (call ws_recv h bytes off len))
+(while (call ws_has_event h) (do
+  (let ev (call ws_next_event h))
+  ;; (get ev kind) (get ev opcode) (get ev code) (get ev flags)
+  ;; (get ev payload) (get ev reason)
+  (drop ev)))
+
+;; 发送帧（客户端自动掩码；服务端不掩码）。
+(let wire (call ws_send_text h "hello"))
+(let pong (call ws_send_ping h "probe"))
+(let bin  (call ws_send_binary h payload))
+(let close_frame (call ws_send_close h (const u32 1000) "bye"))
+
+;; 接收时自动排队的 pong/close 回复：
+(let replies (call ws_flush h))
+(call ws_conn_free h)
+```
+
+`ws_conn_apply_handshake(h, hs)` 将握手结果中的 permessage-deflate 参数
+（启用标志、no-context 标志、窗口位数）应用到用 `ws_options` 创建的连接；
+`ws_conn_new` 本身也会按角色映射选项字段，两种方式均可。
+
+### 事件、状态与错误
+
+| 事件 | 值 | 字段 |
+| --- | ---: | --- |
+| `ev_message_start` | 1 | `opcode`（1 文本、2 二进制）、`flags` 压缩位 |
+| `ev_fragment` | 2 | 消息 `opcode`、`flags` FIN/压缩、`payload` |
+| `ev_message_complete` | 3 | `opcode`、`payload`（未掩码单帧为零拷贝） |
+| `ev_ping` | 4 | `payload` |
+| `ev_pong` | 5 | `payload` |
+| `ev_close` | 6 | `code`、`reason` |
+| `ev_error` | 7 | `code` = `err_*` 标识 |
+
+连接状态：`st_open(0)`、`st_close_sent(1)`、`st_closed(2)`、`st_failed(3)`
+（`ws_conn_state`）。协议错误通过 `error_close_code` 映射到 close 码：
+`1002` 协议错误、`1007` 非法载荷/UTF-8/deflate、`1009` 帧/消息过大。
+
+消息事件顺序为 `ev_message_start`、每帧一个 `ev_fragment`、最后
+`ev_message_complete`。文本分片增量校验；非法字节在触发帧的任何事件之前
+产生 `ev_error`（单帧内的部分载荷也支持快速失败）。close 产生 `ev_close`，
+启用 `auto_close_reply` 时把 close 回复排入 outbox，close 之后的帧被忽略。
+自动 pong 也进入 outbox，通过 `ws_flush`/`ws_take_out` 取出。
+
+### 帧 / UTF-8 / 掩码 / 压缩辅助模块
+
+- `frame.anl`：`parse_frame(data, off, end, role, allow_rsv1, allow_non_minimal,
+  max_frame) -> ws_frame`（`status`：0 需更多字节、1 成功、2 错误）、
+  `peek_frame_header(...)`、`encode_frame(op, fin, rsv1, payload, masked, key)`、
+  `parse_close_payload`、`encode_close_payload`、`close_code_valid`、
+  `close_code_sendable`。
+- `utf8val.anl`：`state_new`、`feed_bytes(data, off, len, state)`、
+  `state_finish`、`valid`、`validate_range`。
+- `mask.anl`：`key_from_header`、`key_from_bytes`、`mask_copy`、
+  `mask_copy_phase`、`mask_copy_vec4`、`mask_copy_simd32`。
+- `deflate.anl`：`zlib_deflate_new/free`、`zlib_inflate_new/free`、
+  `compress_message`、`decompress_message`、`compress_once`、`decompress_once`。
+
+## 测试 CLI
+
+`build/anwebsocket` 从 stdin 读取按行分隔的命令（二进制值用 hex）：
+
+```text
+accept dGhlIHNhbXBsZSBub25jZQ==
+utf8 68656c6c6f
+hs-server <request_hex> [subproto=<hex>] [deflate=1] [noctx=1] [swb=15] [cwb=15]
+hs-req key=<b64> [host=<hex>] [target=<hex>] [protocols=<hex>] [deflate=1] ...
+hs-resp key=<b64> resp=<hex> [protocols=<hex>] [deflate=1] ...
+open <slot 0|1> <role 0|1> [max_frame=..] [max_message=..] [nonminimal=1]
+     [auto_pong=0] [auto_close=0] [deflate=1] [cnc=1] [snc=1] [cwb=9] [swb=9]
+     [frag=1300] [seed=1] [utf8=0]
+recv <slot> <hex>
+events <slot>             # EV k op code flags payload reason ... END
+state <slot>              # STATE n
+flush <slot>              # OUT <hex>
+send-text <slot> <hex>    # FRAME <hex>
+send-binary <slot> <hex>
+send-text-frag <slot> <hex> <chunk>
+send-ping <slot> <hex>
+send-pong <slot> <hex>
+send-close <slot> code=<n> reason=<hex>
+free <slot>
+```
+
+## 测试与合规
+
+最新本地运行（`make build` 后执行 Python 套件）：
+
+| 套件 | 结果 |
+| --- | --- |
+| `build/logic_test` | 通过（AnLang API、UTF-8、掩码变体、帧、握手、连接、压缩、限制） |
+| `tests/vectors_test.py` | 161 通过，0 失败 |
+| `tests/autobahn_test.py` | 160 通过，0 失败（移植 115 个 Autobahn 1.x–10.x 具名用例） |
+| `tests/compression_test.py` | 12 通过，0 失败（RFC 7692） |
+| `tests/split_test.py` | 10 通过，0 失败（5187 个切分会话） |
+| `tests/fuzz_test.py` | 7 项检查通过，0 失败（2330 条随机/变异/合法流） |
+
+RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（包括未运行上游
+Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
+
+## 基准（摘要）
+
+在 Intel Core Ultra 5 125H 上，使用 `REPEATS=3 ROUNDS=15
+./tests/bench/run_bench.sh`、`taskset -c 0`，报告中位数 / 最小值（ns/op）。
+完整口径、公平性说明与瓶颈分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
+| 负载 | uWS 中位/最小 | anwebsocket native 中位/最小 | native 吞吐 | native / uWS |
+| --- | ---: | ---: | ---: | ---: |
+| mask_unmask_1k | 10.460 / 6.343 ns | 970.560 / 853.266 ns | 1055.1 MB/s | 0.01x |
+| mask_unmask_64k | 1453.048 / 1293.392 ns | 59660.300 / 52918.558 ns | 1098.5 MB/s | 0.02x |
+| frame_parse_small | 8.270 / 7.260 ns/frame | 6.844 / 5.948 ns/frame | 6.84 ns/frame | 1.21x |
+| text_utf8_1k | 51.046 / 45.379 ns | 74.194 / 64.588 ns | 13801.6 MB/s | 0.69x |
+| text_utf8_64k | 2679.765 / 2072.738 ns | 3663.872 / 3177.932 ns | 17887.1 MB/s | 0.73x |
+| echo_roundtrip_1k | 73.209 / 64.227 ns | 1750.701 / 1528.221 ns | 584.9 MB/s | 0.04x |
+| echo_roundtrip_64k | 6490.154 / 5681.619 ns | 101114.962 / 87337.163 ns | 648.1 MB/s | 0.06x |
+| fragment_reassembly_64k | 6803.021 / 5886.717 ns | 81465.369 / 71913.594 ns | 804.5 MB/s | 0.08x |
+| permessage_deflate_4k | 16364.955 / 14353.427 ns | 18613.640 / 16499.827 ns | 220.1 MB/s | 0.88x |
+
+本轮 **未达到** 第一阶段/第二阶段性能目标。掩码、echo 与分片重组受限于
+AnLang 字符串不可变、缺少可写字节存储原语（callgrind：`mask_copy` 约 9.2
+条指令/字节，占程序总指令 80%）；UTF-8 校验为 uWS 基线的 0.69–0.73×，原始
+deflate 为直接 zlib 基线的 0.88×。差距与所需编译器原语详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
+## 贡献与许可
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)、[GOVERNANCE.md](GOVERNANCE.md)、
+[SECURITY.md](SECURITY.md)、[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)、
+[DISCLAIMER.md](DISCLAIMER.md)、[AGENTS.md](AGENTS.md)、
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)、[CHANGELOG.md](CHANGELOG.md)。
+
+MIT License，Copyright (c) 2026 zhuweiye。见 [LICENSE](LICENSE)。
