@@ -1,0 +1,1023 @@
+(anl 1
+  (module anwebsocket.handshake)
+
+  (import "model.anl"
+    (only ws_server_opts ws_client_opts ws_handshake
+          hs_err_none hs_err_partial hs_err_too_large hs_err_method
+          hs_err_version hs_err_websocket_version hs_err_upgrade
+          hs_err_connection hs_err_key hs_err_host hs_err_syntax
+          hs_err_status hs_err_accept hs_err_protocol hs_err_extension
+          server_opts_default client_opts_default ws_guid))
+  (import "crypto.anl" (only accept_key key_valid))
+  (import "utf8val.anl" (only valid))
+  (import "codec.anl" (only base64_encode))
+
+  ;; ------------------------------------------------------------------
+  ;; Small HTTP/1.1 header parsing helpers (strict CRLF, case-insensitive
+  ;; field names, comma token lists).
+  ;; ------------------------------------------------------------------
+
+  (fn is_tchar
+    (params (c u8))
+    (ret bool)
+    (effects)
+    (if (and (ge c (const u8 48)) (le c (const u8 57))) (do (return (const bool true))) (do))
+    (if (and (ge c (const u8 65)) (le c (const u8 90))) (do (return (const bool true))) (do))
+    (if (and (ge c (const u8 97)) (le c (const u8 122))) (do (return (const bool true))) (do))
+    (if (eq c (const u8 33)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 35)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 36)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 37)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 38)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 39)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 42)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 43)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 45)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 46)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 94)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 95)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 96)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 124)) (do (return (const bool true))) (do))
+    (if (eq c (const u8 126)) (do (return (const bool true))) (do))
+    (return (const bool false)))
+
+  (fn is_ows
+    (params (c u8))
+    (ret bool)
+    (effects)
+    (return (or (eq c (const u8 32)) (eq c (const u8 9)))))
+
+  (fn lower_u8
+    (params (c u8))
+    (ret u8)
+    (effects)
+    (if (and (ge c (const u8 65)) (le c (const u8 90)))
+      (do (return (add c (const u8 32))))
+      (do))
+    (return c))
+
+  (fn ci_eq
+    (params (a string) (b string))
+    (ret bool)
+    (effects)
+    (let na (str.len a))
+    (let nb (str.len b))
+    (if (ne na nb) (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i na)) (do
+      (if (ne (call lower_u8 (str.byte_at a i)) (call lower_u8 (str.byte_at b i)))
+        (do (set ok (const bool false)))
+        (do))
+      (set i (add i (const u64 1)))))
+    (return ok))
+
+  (fn trim_ows
+    (params (s string))
+    (ret string)
+    (effects)
+    (let n (str.len s))
+    (let a (const u64 0))
+    (let b n)
+    (while (and (lt a b) (call is_ows (str.byte_at s a))) (do
+      (set a (add a (const u64 1)))))
+    (while (and (gt b a) (call is_ows (str.byte_at s (sub b (const u64 1))))) (do
+      (set b (sub b (const u64 1)))))
+    (return (str.slice s a (sub b a))))
+
+  (fn valid_header_name
+    (params (s string))
+    (ret bool)
+    (effects)
+    (let n (str.len s))
+    (if (eq n (const u64 0)) (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i n)) (do
+      (if (call is_tchar (str.byte_at s i))
+        (do)
+        (do (set ok (const bool false))))
+      (set i (add i (const u64 1)))))
+    (return ok))
+
+  (fn valid_header_value
+    (params (s string))
+    (ret bool)
+    (effects)
+    (let n (str.len s))
+    (let i (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i n)) (do
+      (let c (str.byte_at s i))
+      (if (eq c (const u8 9))
+        (do)
+        (do
+          (if (or (lt c (const u8 32)) (eq c (const u8 127)))
+            (do (set ok (const bool false)))
+            (do))))
+      (set i (add i (const u64 1)))))
+    (return ok))
+
+  ;; Find the first byte matching c at or after from, or U64_MAX.
+  (fn find_byte_from
+    (params (s string) (c u8) (from u64))
+    (ret u64)
+    (effects)
+    (let n (str.len s))
+    (let i from)
+    (let found (const bool false))
+    (while (and (not found) (lt i n)) (do
+      (if (eq (str.byte_at s i) c)
+        (do (set found (const bool true)))
+        (do (set i (add i (const u64 1)))))))
+    (if found (do (return i)) (do))
+    (return (const u64 18446744073709551615)))
+
+  (fn find_crlf_from
+    (params (s string) (from u64))
+    (ret u64)
+    (effects)
+    (return (str.find s "\r\n" from)))
+
+  ;; True when a comma-separated token list contains `tok` (ASCII
+  ;; case-insensitive).  Empty list elements are ignored.
+  (fn token_list_has
+    (params (value string) (tok string))
+    (ret bool)
+    (effects alloc)
+    (let n (str.len value))
+    (let pos (const u64 0))
+    (let found (const bool false))
+    (while (and (not found) (le pos n)) (do
+      (let comma (call find_byte_from value (const u8 44) pos))
+      (let stop (if (eq comma (const u64 18446744073709551615)) n comma))
+      (let item (call trim_ows (str.slice value pos (sub stop pos))))
+      (if (call ci_eq item tok) (do (set found (const bool true))) (do))
+      (if (eq comma (const u64 18446744073709551615))
+        (do (set pos (add n (const u64 1))))
+        (do (set pos (add comma (const u64 1)))))))
+    (return found))
+
+  ;; Exact case-sensitive comma-list membership (subprotocols are tokens and
+  ;; compared case-sensitively per RFC 6455).
+  (fn token_list_has_exact
+    (params (value string) (tok string))
+    (ret bool)
+    (effects alloc)
+    (let n (str.len value))
+    (let pos (const u64 0))
+    (let found (const bool false))
+    (while (and (not found) (le pos n)) (do
+      (let comma (call find_byte_from value (const u8 44) pos))
+      (let stop (if (eq comma (const u64 18446744073709551615)) n comma))
+      (let item (call trim_ows (str.slice value pos (sub stop pos))))
+      (if (str.eq item tok) (do (set found (const bool true))) (do))
+      (if (eq comma (const u64 18446744073709551615))
+        (do (set pos (add n (const u64 1))))
+        (do (set pos (add comma (const u64 1)))))))
+    (return found))
+
+  (fn parse_dec_u32
+    (params (s string))
+    (ret i64)
+    (effects)
+    (let n (str.len s))
+    (if (eq n (const u64 0)) (do (return (const i64 -1))) (do))
+    (let i (const u64 0))
+    (let v (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i n)) (do
+      (let c (str.byte_at s i))
+      (if (and (ge c (const u8 48)) (le c (const u8 57)))
+        (do (set v (add (mul v (const u64 10)) (cast wrap u64 (sub c (const u8 48))))))
+        (do (set ok (const bool false))))
+      (set i (add i (const u64 1)))))
+    (if ok (do (return (cast wrap i64 v))) (do))
+    (return (const i64 -1)))
+
+  (fn append_header
+    (params (acc string) (name string) (value string))
+    (ret string)
+    (effects alloc)
+    (return (str.concat acc (str.concat name (str.concat ": " (str.concat value "\r\n"))))))
+
+  ;; ------------------------------------------------------------------
+  ;; permessage-deflate negotiation (RFC 7692)
+  ;; ------------------------------------------------------------------
+
+  (type struct deflate_offer
+    (field valid bool)
+    (field server_no_context bool)
+    (field client_no_context bool)
+    (field server_wb u32)
+    (field client_wb u32)
+    (field client_wb_bare bool))
+
+  (type struct deflate_neg
+    (field accepted bool)
+    (field header string)
+    (field server_no_context bool)
+    (field client_no_context bool)
+    (field server_wb u32)
+    (field client_wb u32))
+
+  (type struct ext_span
+    (field start u64)
+    (field stop u64)
+    (field next u64))
+
+  ;; Find the next comma-separated extension segment, honoring quoted strings.
+  (fn ext_span_next
+    (params (s string) (pos u64))
+    (ret ext_span)
+    (effects)
+    (let n (str.len s))
+    (let i pos)
+    (let inq (const bool false))
+    (let esc (const bool false))
+    (let done (const bool false))
+    (while (and (not done) (lt i n)) (do
+      (let c (str.byte_at s i))
+      (if inq (do
+        (if esc (do (set esc (const bool false)))
+          (do
+            (if (eq c (const u8 92)) (do (set esc (const bool true)))
+              (do
+                (if (eq c (const u8 34)) (do (set inq (const bool false))) (do)))))))
+        (do
+          (if (eq c (const u8 34)) (do (set inq (const bool true)))
+            (do
+              (if (eq c (const u8 44)) (do (set done (const bool true))) (do))))))
+      (if (not done) (do (set i (add i (const u64 1)))) (do))))
+    (let next (if (lt i n) (add i (const u64 1)) n))
+    (return (make ext_span (field start pos) (field stop i) (field next next))))
+
+  (fn strip_quotes
+    (params (s string))
+    (ret string)
+    (effects)
+    (let n (str.len s))
+    (if (and (ge n (const u64 2))
+             (and (eq (str.byte_at s (const u64 0)) (const u8 34))
+                  (eq (str.byte_at s (sub n (const u64 1))) (const u8 34))))
+      (do (return (str.slice s (const u64 1) (sub n (const u64 2)))))
+      (do))
+    (return s))
+
+  ;; Parse one extension offer segment.  Only permessage-deflate is
+  ;; understood; malformed or unknown offers return valid=false and are
+  ;; ignored, as required for extension negotiation.
+  (fn parse_deflate_offer
+    (params (seg string))
+    (ret deflate_offer)
+    (effects alloc)
+    (let bad (make deflate_offer
+      (field valid (const bool false))
+      (field server_no_context (const bool false))
+      (field client_no_context (const bool false))
+      (field server_wb (const u32 0))
+      (field client_wb (const u32 0))
+      (field client_wb_bare (const bool false))))
+    (let n (str.len seg))
+    (let semi (call find_byte_from seg (const u8 59) (const u64 0)))
+    (let name_stop (if (eq semi (const u64 18446744073709551615)) n semi))
+    (let name (call trim_ows (str.slice seg (const u64 0) name_stop)))
+    (if (not (call ci_eq name "permessage-deflate")) (do (return bad)) (do))
+    (let valid (const bool true))
+    (let snc (const bool false))
+    (let cnc (const bool false))
+    (let swb (const u32 0))
+    (let cwb (const u32 0))
+    (let cwb_bare (const bool false))
+    (let pos (if (eq semi (const u64 18446744073709551615)) n (add semi (const u64 1))))
+    (while (and valid (lt pos n)) (do
+      (let nsemi (call find_byte_from seg (const u8 59) pos))
+      (let stop (if (eq nsemi (const u64 18446744073709551615)) n nsemi))
+      (let param (call trim_ows (str.slice seg pos (sub stop pos))))
+      (if (eq (str.len param) (const u64 0))
+        (do (set valid (const bool false)))
+        (do
+          (let eqp (call find_byte_from param (const u8 61) (const u64 0)))
+          (let hasval (ne eqp (const u64 18446744073709551615)))
+          (let pname (if hasval
+            (call trim_ows (str.slice param (const u64 0) eqp))
+            param))
+          (let pval (if hasval
+            (call strip_quotes (call trim_ows (str.slice param (add eqp (const u64 1))
+                                                             (sub (str.len param) (add eqp (const u64 1))))))
+            ""))
+          (if (call ci_eq pname "server_no_context_takeover") (do
+            (if (or hasval snc) (do (set valid (const bool false))) (do (set snc (const bool true)))))
+            (do))
+          (if (call ci_eq pname "client_no_context_takeover") (do
+            (if (or hasval cnc) (do (set valid (const bool false))) (do (set cnc (const bool true)))))
+            (do))
+          (if (call ci_eq pname "server_max_window_bits") (do
+            (if (or (not hasval) (ne swb (const u32 0))) (do (set valid (const bool false)))
+              (do
+                (let v (call parse_dec_u32 pval))
+                (if (and (ge v (const i64 8)) (le v (const i64 15)))
+                  (do (set swb (cast wrap u32 v)))
+                  (do (set valid (const bool false)))))))
+            (do))
+          (if (call ci_eq pname "client_max_window_bits") (do
+            (if (ne cwb (const u32 0)) (do (set valid (const bool false)))
+              (do
+                (if hasval (do
+                  (let v2 (call parse_dec_u32 pval))
+                  (if (and (ge v2 (const i64 8)) (le v2 (const i64 15)))
+                    (do (set cwb (cast wrap u32 v2)))
+                    (do (set valid (const bool false)))))
+                  (do
+                    (if cwb_bare (do (set valid (const bool false)))
+                      (do (set cwb_bare (const bool true)))))))))
+            (do))
+          (if (and (not (call ci_eq pname "server_no_context_takeover"))
+                   (and (not (call ci_eq pname "client_no_context_takeover"))
+                        (and (not (call ci_eq pname "server_max_window_bits"))
+                             (not (call ci_eq pname "client_max_window_bits")))))
+            (do (set valid (const bool false)))
+            (do))))
+      (if (eq nsemi (const u64 18446744073709551615))
+        (do (set pos n))
+        (do (set pos (add nsemi (const u64 1)))))))
+    (if valid
+      (do
+        (drop bad)
+        (return (make deflate_offer
+          (field valid (const bool true))
+          (field server_no_context snc)
+          (field client_no_context cnc)
+          (field server_wb swb)
+          (field client_wb cwb)
+          (field client_wb_bare cwb_bare))))
+      (do))
+    (return bad))
+
+  (fn min_wb
+    (params (a u32) (b u32))
+    (ret u32)
+    (effects)
+    (if (lt a b) (do (return a)) (do))
+    (return b))
+
+  (fn negotiate_deflate_server
+    (params (ext_hdr string) (enable bool) (no_ctx bool) (opt_swb u32) (opt_cwb u32))
+    (ret deflate_neg)
+    (effects alloc)
+    (let none (make deflate_neg
+      (field accepted (const bool false))
+      (field header "")
+      (field server_no_context (const bool false))
+      (field client_no_context (const bool false))
+      (field server_wb (const u32 15))
+      (field client_wb (const u32 15))))
+    (if (or (not enable) (eq (str.len ext_hdr) (const u64 0)))
+      (do (return none))
+      (do))
+    (let n (str.len ext_hdr))
+    (let pos (const u64 0))
+    (let found (const bool false))
+    (let result none)
+    (while (and (not found) (lt pos n)) (do
+      (let sp (call ext_span_next ext_hdr pos))
+      (let seg (str.slice ext_hdr (get sp start) (sub (get sp stop) (get sp start))))
+      (set pos (get sp next))
+      (drop sp)
+      (let offer (call parse_deflate_offer seg))
+      (if (get offer valid) (do
+        (set found (const bool true))
+        (let swb (if (gt (get offer server_wb) (const u32 0))
+          (call min_wb (get offer server_wb) opt_swb)
+          (const u32 15)))
+        ;; Enforce 8..15 after min with opts (0 opts means default 15).
+        (if (lt swb (const u32 8)) (do (set swb (const u32 8))) (do))
+        (let include_swb (gt (get offer server_wb) (const u32 0)))
+        (let cwb (const u32 15))
+        (let include_cwb (const bool false))
+        (if (or (get offer client_wb_bare) (gt (get offer client_wb) (const u32 0))) (do
+          (set include_cwb (const bool true))
+          (set cwb (if (gt (get offer client_wb) (const u32 0))
+            (call min_wb (get offer client_wb) opt_cwb)
+            opt_cwb))
+          (if (lt cwb (const u32 8)) (do (set cwb (const u32 8))) (do)))
+          (do))
+        (let hdr "permessage-deflate")
+        (if no_ctx (do
+          (set hdr (str.concat hdr "; server_no_context_takeover"))
+          (set hdr (str.concat hdr "; client_no_context_takeover")))
+          (do))
+        (if include_swb (do
+          (set hdr (str.concat hdr "; server_max_window_bits="))
+          (set hdr (str.concat hdr (str.from_u64 (cast wrap u64 swb)))))
+          (do))
+        (if include_cwb (do
+          (set hdr (str.concat hdr "; client_max_window_bits="))
+          (set hdr (str.concat hdr (str.from_u64 (cast wrap u64 cwb)))))
+          (do))
+        (set result (make deflate_neg
+          (field accepted (const bool true))
+          (field header hdr)
+          (field server_no_context no_ctx)
+          (field client_no_context no_ctx)
+          (field server_wb swb)
+          (field client_wb cwb))))
+        (do))
+      (drop offer)))
+    (return result))
+
+  ;; Parse a server's Sec-WebSocket-Extensions response value.
+  (fn parse_deflate_response
+    (params (hdr string))
+    (ret deflate_neg)
+    (effects alloc)
+    (let none (make deflate_neg
+      (field accepted (const bool false))
+      (field header "")
+      (field server_no_context (const bool false))
+      (field client_no_context (const bool false))
+      (field server_wb (const u32 15))
+      (field client_wb (const u32 15))))
+    (let sp (call ext_span_next hdr (const u64 0)))
+    (let seg (str.slice hdr (get sp start) (sub (get sp stop) (get sp start))))
+    (let next (get sp next))
+    (drop sp)
+    ;; More than one extension response is not supported by this library.
+    (if (lt next (str.len hdr)) (do (return none)) (do))
+    (let n (str.len seg))
+    (let semi (call find_byte_from seg (const u8 59) (const u64 0)))
+    (let name_stop (if (eq semi (const u64 18446744073709551615)) n semi))
+    (let name (call trim_ows (str.slice seg (const u64 0) name_stop)))
+    (if (not (call ci_eq name "permessage-deflate")) (do (return none)) (do))
+    (let valid (const bool true))
+    (let snc (const bool false))
+    (let cnc (const bool false))
+    (let swb (const u32 15))
+    (let swb_seen (const bool false))
+    (let cwb (const u32 15))
+    (let cwb_seen (const bool false))
+    (let pos (if (eq semi (const u64 18446744073709551615)) n (add semi (const u64 1))))
+    (while (and valid (lt pos n)) (do
+      (let nsemi (call find_byte_from seg (const u8 59) pos))
+      (let stop (if (eq nsemi (const u64 18446744073709551615)) n nsemi))
+      (let param (call trim_ows (str.slice seg pos (sub stop pos))))
+      (if (eq (str.len param) (const u64 0)) (do (set valid (const bool false)))
+        (do
+          (let eqp (call find_byte_from param (const u8 61) (const u64 0)))
+          (let hasval (ne eqp (const u64 18446744073709551615)))
+          (let pname (if hasval (call trim_ows (str.slice param (const u64 0) eqp)) param))
+          (let pval (if hasval
+            (call strip_quotes (call trim_ows (str.slice param (add eqp (const u64 1))
+                                                             (sub (str.len param) (add eqp (const u64 1))))))
+            ""))
+          (if (call ci_eq pname "server_no_context_takeover") (do
+            (if (or hasval snc) (do (set valid (const bool false))) (do (set snc (const bool true)))))
+            (do))
+          (if (call ci_eq pname "client_no_context_takeover") (do
+            (if (or hasval cnc) (do (set valid (const bool false))) (do (set cnc (const bool true)))))
+            (do))
+          (if (call ci_eq pname "server_max_window_bits") (do
+            (if (or (not hasval) swb_seen) (do (set valid (const bool false)))
+              (do
+                (let v (call parse_dec_u32 pval))
+                (if (and (ge v (const i64 8)) (le v (const i64 15)))
+                  (do (set swb (cast wrap u32 v)) (set swb_seen (const bool true)))
+                  (do (set valid (const bool false)))))))
+            (do))
+          (if (call ci_eq pname "client_max_window_bits") (do
+            (if (or (not hasval) cwb_seen) (do (set valid (const bool false)))
+              (do
+                (let v2 (call parse_dec_u32 pval))
+                (if (and (ge v2 (const i64 8)) (le v2 (const i64 15)))
+                  (do (set cwb (cast wrap u32 v2)) (set cwb_seen (const bool true)))
+                  (do (set valid (const bool false)))))))
+            (do))
+          (if (and (not (call ci_eq pname "server_no_context_takeover"))
+                   (and (not (call ci_eq pname "client_no_context_takeover"))
+                        (and (not (call ci_eq pname "server_max_window_bits"))
+                             (not (call ci_eq pname "client_max_window_bits")))))
+            (do (set valid (const bool false)))
+            (do))))
+      (if (eq nsemi (const u64 18446744073709551615))
+        (do (set pos n))
+        (do (set pos (add nsemi (const u64 1)))))))
+    (if valid
+      (do
+        (drop none)
+        (return (make deflate_neg
+          (field accepted (const bool true))
+          (field header hdr)
+          (field server_no_context snc)
+          (field client_no_context cnc)
+          (field server_wb swb)
+          (field client_wb cwb))))
+      (do))
+    (return none))
+
+  ;; ------------------------------------------------------------------
+  ;; Handshake request/response generation
+  ;; ------------------------------------------------------------------
+
+  (fn status_reason
+    (params (status u32))
+    (ret string)
+    (effects)
+    (if (eq status (const u32 101)) (do (return "Switching Protocols")) (do))
+    (if (eq status (const u32 400)) (do (return "Bad Request")) (do))
+    (if (eq status (const u32 405)) (do (return "Method Not Allowed")) (do))
+    (if (eq status (const u32 426)) (do (return "Upgrade Required")) (do))
+    (if (eq status (const u32 431)) (do (return "Request Header Fields Too Large")) (do))
+    (return "Bad Request"))
+
+  (fn error_response
+    (params (status u32) (extra string))
+    (ret string)
+    (effects alloc)
+    (let r "HTTP/1.1 ")
+    (set r (str.concat r (str.from_u64 (cast wrap u64 status))))
+    (set r (str.concat r " "))
+    (set r (str.concat r (call status_reason status)))
+    (set r (str.concat r "\r\nConnection: close\r\nContent-Length: 0\r\n"))
+    (set r (str.concat r extra))
+    (set r (str.concat r "\r\n"))
+    (return r))
+
+  (fn handshake_fail
+    (params (err u32) (status u32) (extra string))
+    (ret ws_handshake)
+    (effects alloc)
+    (return (make ws_handshake
+      (field ok (const bool false))
+      (field err err)
+      (field http_status status)
+      (field response (call error_response status extra))
+      (field target "")
+      (field origin "")
+      (field key "")
+      (field accept "")
+      (field protocol "")
+      (field extensions "")
+      (field deflate (const bool false))
+      (field server_no_context_takeover (const bool false))
+      (field client_no_context_takeover (const bool false))
+      (field server_max_window_bits (const u32 15))
+      (field client_max_window_bits (const u32 15))
+      (field header_len (const u64 0)))))
+
+  (fn hs_result_ok
+    (params (target string) (origin string) (key string) (accept string)
+            (protocol string) (extensions string) (neg deflate_neg)
+            (response string) (header_len u64))
+    (ret ws_handshake)
+    (effects)
+    (let accepted (get neg accepted))
+    (let snc (get neg server_no_context))
+    (let cnc (get neg client_no_context))
+    (let swb (get neg server_wb))
+    (let cwb (get neg client_wb))
+    (drop neg)
+    (return (make ws_handshake
+      (field ok (const bool true))
+      (field err (const u32 0))
+      (field http_status (const u32 101))
+      (field response response)
+      (field target target)
+      (field origin origin)
+      (field key key)
+      (field accept accept)
+      (field protocol protocol)
+      (field extensions extensions)
+      (field deflate accepted)
+      (field server_no_context_takeover snc)
+      (field client_no_context_takeover cnc)
+      (field server_max_window_bits swb)
+      (field client_max_window_bits cwb)
+      (field header_len header_len))))
+
+  ;; Parse a client's HTTP Upgrade request and generate the 101 response.
+  (fn handshake_server_opts
+    (params (req string) (opts ws_server_opts))
+    (ret ws_handshake)
+    (effects alloc)
+    (let max_hdr (get opts max_header_bytes))
+    (let want_proto (get opts subprotocol))
+    (let opt_enable_deflate (get opts enable_deflate))
+    (let opt_no_ctx (get opts no_context_takeover))
+    (let opt_swb (get opts server_max_window_bits))
+    (let opt_cwb (get opts client_max_window_bits))
+    (drop opts)
+    (let n (str.len req))
+    (if (gt n max_hdr) (do (return (call handshake_fail (call hs_err_too_large) (const u32 431) ""))) (do))
+    (let hend (str.find req "\r\n\r\n" (const u64 0)))
+    (if (eq hend (const u64 18446744073709551615))
+      (do
+        ;; Distinguish an oversized/incomplete head later; report partial.
+        (return (call handshake_fail (call hs_err_partial) (const u32 0) "")))
+      (do))
+    (let head_len (add hend (const u64 4)))
+    ;; Request line.
+    (let rl_end (call find_crlf_from req (const u64 0)))
+    (if (or (eq rl_end (const u64 18446744073709551615)) (gt rl_end hend))
+      (do (return (call handshake_fail (call hs_err_syntax) (const u32 400) ""))) (do))
+    (if (lt rl_end (const u64 4)) (do (return (call handshake_fail (call hs_err_syntax) (const u32 400) ""))) (do))
+    (if (not (str.eq (str.slice req (const u64 0) (const u64 3)) "GET"))
+      (do (return (call handshake_fail (call hs_err_method) (const u32 405) "Allow: GET\r\n"))) (do))
+    (if (ne (str.byte_at req (const u64 3)) (const u8 32))
+      (do (return (call handshake_fail (call hs_err_syntax) (const u32 400) ""))) (do))
+    (let tstart (const u64 4))
+    (let tend (call find_byte_from req (const u8 32) tstart))
+    (if (or (eq tend (const u64 18446744073709551615)) (ge tend rl_end))
+      (do (return (call handshake_fail (call hs_err_syntax) (const u32 400) ""))) (do))
+    (let target (str.slice req tstart (sub tend tstart)))
+    (let tvalid (const bool true))
+    (let ti (const u64 0))
+    (while (and tvalid (lt ti (str.len target))) (do
+      (let tc (str.byte_at target ti))
+      (if (or (le tc (const u8 32)) (ge tc (const u8 127)))
+        (do (set tvalid (const bool false)))
+        (do))
+      (set ti (add ti (const u64 1)))))
+    (if (not tvalid) (do (return (call handshake_fail (call hs_err_syntax) (const u32 400) ""))) (do))
+    (let vstart (add tend (const u64 1)))
+    (let vstr (str.slice req vstart (sub rl_end vstart)))
+    (if (not (str.eq vstr "HTTP/1.1"))
+      (do (return (call handshake_fail (call hs_err_version) (const u32 400) ""))) (do))
+    ;; Header fields.
+    (let pos (add rl_end (const u64 2)))
+    (let upgrade_hdr "")
+    (let conn_hdr "")
+    (let key "")
+    (let key_count (const u32 0))
+    (let version "")
+    (let version_count (const u32 0))
+    (let host "")
+    (let host_count (const u32 0))
+    (let origin "")
+    (let protocols "")
+    (let extensions "")
+    (let syn_ok (const bool true))
+    (while (and syn_ok (lt pos hend)) (do
+      (let le (call find_crlf_from req pos))
+      (if (or (eq le (const u64 18446744073709551615)) (gt le hend))
+        (do (set syn_ok (const bool false)))
+        (do
+          (let line (str.slice req pos (sub le pos)))
+          (let ln (str.len line))
+          (if (eq ln (const u64 0)) (do (set syn_ok (const bool false))) (do))
+          (if (and syn_ok (or (eq (str.byte_at line (const u64 0)) (const u8 32))
+                              (eq (str.byte_at line (const u64 0)) (const u8 9))))
+            (do (set syn_ok (const bool false)))
+            (do))
+          (let colon (call find_byte_from line (const u8 58) (const u64 0)))
+          (if (and syn_ok (or (eq colon (const u64 18446744073709551615))
+                              (or (eq colon (const u64 0))
+                                  (eq colon (sub ln (const u64 1))))))
+            (do (set syn_ok (const bool false)))
+            (do))
+          (if syn_ok (do
+            (let hname (str.slice line (const u64 0) colon))
+            (let hval (call trim_ows (str.slice line (add colon (const u64 1)) (sub ln (add colon (const u64 1))))))
+            (if (or (not (call valid_header_name hname)) (not (call valid_header_value hval)))
+              (do (set syn_ok (const bool false)))
+              (do
+                (if (call ci_eq hname "upgrade") (do
+                  (set upgrade_hdr (if (eq (str.len upgrade_hdr) (const u64 0)) hval (str.concat upgrade_hdr (str.concat ", " hval)))))
+                  (do))
+                (if (call ci_eq hname "connection") (do
+                  (set conn_hdr (if (eq (str.len conn_hdr) (const u64 0)) hval (str.concat conn_hdr (str.concat ", " hval)))))
+                  (do))
+                (if (call ci_eq hname "host") (do
+                  (set host_count (add host_count (const u32 1)))
+                  (set host hval))
+                  (do))
+                (if (call ci_eq hname "origin") (do (set origin hval)) (do))
+                (if (call ci_eq hname "sec-websocket-key") (do
+                  (set key_count (add key_count (const u32 1)))
+                  (set key hval))
+                  (do))
+                (if (call ci_eq hname "sec-websocket-version") (do
+                  (set version_count (add version_count (const u32 1)))
+                  (set version hval))
+                  (do))
+                (if (call ci_eq hname "sec-websocket-protocol") (do
+                  (set protocols (if (eq (str.len protocols) (const u64 0)) hval (str.concat protocols (str.concat ", " hval)))))
+                  (do))
+                (if (call ci_eq hname "sec-websocket-extensions") (do
+                  (set extensions (if (eq (str.len extensions) (const u64 0)) hval (str.concat extensions (str.concat ", " hval)))))
+                  (do))))
+            )
+            (do))
+          (set pos (add le (const u64 2)))))))
+    (if (not syn_ok) (do (return (call handshake_fail (call hs_err_syntax) (const u32 400) ""))) (do))
+    ;; Required handshake fields.
+    (if (not (call token_list_has upgrade_hdr "websocket"))
+      (do (return (call handshake_fail (call hs_err_upgrade) (const u32 400) "Upgrade: websocket\r\n"))) (do))
+    (if (not (call token_list_has conn_hdr "upgrade"))
+      (do (return (call handshake_fail (call hs_err_connection) (const u32 400) "Upgrade: websocket\r\nConnection: Upgrade\r\n"))) (do))
+    (if (or (ne version_count (const u32 1)) (not (str.eq version "13")))
+      (do (return (call handshake_fail (call hs_err_websocket_version) (const u32 426) "Sec-WebSocket-Version: 13\r\n"))) (do))
+    (if (ne key_count (const u32 1))
+      (do (return (call handshake_fail (call hs_err_key) (const u32 400) ""))) (do))
+    (if (not (call key_valid key))
+      (do (return (call handshake_fail (call hs_err_key) (const u32 400) ""))) (do))
+    (if (or (ne host_count (const u32 1)) (eq (str.len host) (const u64 0)))
+      (do (return (call handshake_fail (call hs_err_host) (const u32 400) ""))) (do))
+    ;; Subprotocol selection (optional; only an offered token may be selected).
+    (let chosen_proto "")
+    (if (and (gt (str.len want_proto) (const u64 0))
+             (call token_list_has_exact protocols want_proto))
+      (do (set chosen_proto want_proto))
+      (do))
+    ;; Extension negotiation.
+    (let neg (call negotiate_deflate_server extensions opt_enable_deflate opt_no_ctx opt_swb opt_cwb))
+    (let ext_resp (get neg header))
+    (let accept (call accept_key key))
+    (let resp "HTTP/1.1 101 Switching Protocols\r\n")
+    (set resp (str.concat resp "Upgrade: websocket\r\n"))
+    (set resp (str.concat resp "Connection: Upgrade\r\n"))
+    (set resp (str.concat resp "Sec-WebSocket-Accept: "))
+    (set resp (str.concat resp accept))
+    (set resp (str.concat resp "\r\n"))
+    (if (gt (str.len chosen_proto) (const u64 0)) (do
+      (set resp (str.concat resp "Sec-WebSocket-Protocol: "))
+      (set resp (str.concat resp chosen_proto))
+      (set resp (str.concat resp "\r\n")))
+      (do))
+    (if (gt (str.len ext_resp) (const u64 0)) (do
+      (set resp (str.concat resp "Sec-WebSocket-Extensions: "))
+      (set resp (str.concat resp ext_resp))
+      (set resp (str.concat resp "\r\n")))
+      (do))
+    (set resp (str.concat resp "\r\n"))
+    (return (call hs_result_ok target origin key accept chosen_proto ext_resp neg resp head_len)))
+
+  ;; Public default server handshake: no subprotocol, extensions disabled.
+  (fn handshake_server
+    (params (req string))
+    (ret ws_handshake)
+    (effects alloc)
+    (return (call handshake_server_opts req (call server_opts_default))))
+
+  ;; ------------------------------------------------------------------
+  ;; Client handshake: request generation and response verification
+  ;; ------------------------------------------------------------------
+
+  (fn key_from_raw16
+    (params (raw string))
+    (ret string)
+    (effects alloc)
+    (if (ne (str.len raw) (const u64 16)) (do (return "")) (do))
+    (return (call base64_encode raw)))
+
+  (fn client_fail
+    (params (resp string) (status u32) (err u32) (key string))
+    (ret ws_handshake)
+    (effects)
+    (return (make ws_handshake
+      (field ok (const bool false))
+      (field err err)
+      (field http_status status)
+      (field response resp)
+      (field target "")
+      (field origin "")
+      (field key key)
+      (field accept "")
+      (field protocol "")
+      (field extensions "")
+      (field deflate (const bool false))
+      (field server_no_context_takeover (const bool false))
+      (field client_no_context_takeover (const bool false))
+      (field server_max_window_bits (const u32 15))
+      (field client_max_window_bits (const u32 15))
+      (field header_len (const u64 0)))))
+
+  (fn build_client_ext_offer
+    (params (cnc bool) (snc bool) (cwb u32) (swb u32))
+    (ret string)
+    (effects alloc)
+    (let h "permessage-deflate")
+    (if cnc (do (set h (str.concat h "; client_no_context_takeover"))) (do))
+    (if snc (do (set h (str.concat h "; server_no_context_takeover"))) (do))
+    (if (and (ge cwb (const u32 8)) (le cwb (const u32 15))) (do
+      (set h (str.concat h "; client_max_window_bits="))
+      (set h (str.concat h (str.from_u64 (cast wrap u64 cwb)))))
+      (do))
+    (if (and (ge swb (const u32 8)) (le swb (const u32 15))) (do
+      (set h (str.concat h "; server_max_window_bits="))
+      (set h (str.concat h (str.from_u64 (cast wrap u64 swb)))))
+      (do))
+    (return h))
+
+  (fn handshake_client_request
+    (params (key string) (opts ws_client_opts))
+    (ret ws_handshake)
+    (effects alloc)
+    (let host (get opts host))
+    (let target (get opts target))
+    (let origin (get opts origin))
+    (let protocols (get opts subprotocols))
+    (let offer_deflate (get opts offer_deflate))
+    (let cnc (get opts client_no_context_takeover))
+    (let snc (get opts server_no_context_takeover))
+    (let cwb (get opts client_max_window_bits))
+    (let swb (get opts server_max_window_bits))
+    (drop opts)
+    (if (not (call key_valid key))
+      (do (return (call client_fail "" (const u32 0) (call hs_err_key) key)))
+      (do))
+    (if (eq (str.len target) (const u64 0)) (do (set target "/")) (do))
+    (let req "GET ")
+    (set req (str.concat req target))
+    (set req (str.concat req " HTTP/1.1\r\nHost: "))
+    (set req (str.concat req host))
+    (set req (str.concat req "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: "))
+    (set req (str.concat req key))
+    (set req (str.concat req "\r\nSec-WebSocket-Version: 13\r\n"))
+    (if (gt (str.len origin) (const u64 0)) (do
+      (set req (str.concat req "Origin: "))
+      (set req (str.concat req origin))
+      (set req (str.concat req "\r\n")))
+      (do))
+    (if (gt (str.len protocols) (const u64 0)) (do
+      (set req (str.concat req "Sec-WebSocket-Protocol: "))
+      (set req (str.concat req protocols))
+      (set req (str.concat req "\r\n")))
+      (do))
+    (let ext_offer "")
+    (if offer_deflate (do
+      (set ext_offer (call build_client_ext_offer cnc snc cwb swb))
+      (set req (str.concat req "Sec-WebSocket-Extensions: "))
+      (set req (str.concat req ext_offer))
+      (set req (str.concat req "\r\n")))
+      (do))
+    (set req (str.concat req "\r\n"))
+    (return (make ws_handshake
+      (field ok (const bool true))
+      (field err (const u32 0))
+      (field http_status (const u32 0))
+      (field response req)
+      (field target target)
+      (field origin origin)
+      (field key key)
+      (field accept (call accept_key key))
+      (field protocol "")
+      (field extensions ext_offer)
+      (field deflate (const bool false))
+      (field server_no_context_takeover (const bool false))
+      (field client_no_context_takeover (const bool false))
+      (field server_max_window_bits (const u32 15))
+      (field client_max_window_bits (const u32 15))
+      (field header_len (str.len req)))))
+
+  ;; Parse and validate a 101 response.  The optional `opts` is used to verify
+  ;; the selected subprotocol and extension parameters against the offer.
+  (fn handshake_client_parse_opts
+    (params (resp string) (key string) (opts ws_client_opts))
+    (ret ws_handshake)
+    (effects alloc)
+    (let want_sub (get opts subprotocols))
+    (let offer_deflate (get opts offer_deflate))
+    (let off_cwb (get opts client_max_window_bits))
+    (let off_swb (get opts server_max_window_bits))
+    (drop opts)
+    (let hend (str.find resp "\r\n\r\n" (const u64 0)))
+    (if (eq hend (const u64 18446744073709551615))
+      (do (return (call client_fail resp (const u32 0) (call hs_err_partial) key)))
+      (do))
+    (let head_len (add hend (const u64 4)))
+    (let rl_end (call find_crlf_from resp (const u64 0)))
+    (if (or (eq rl_end (const u64 18446744073709551615)) (gt rl_end hend))
+      (do (return (call client_fail resp (const u32 0) (call hs_err_syntax) key)))
+      (do))
+    (let n (str.len resp))
+    ;; Status line: HTTP/1.1 SP 3DIGIT [SP reason]
+    (let sl (str.slice resp (const u64 0) rl_end))
+    (if (or (lt (str.len sl) (const u64 12))
+            (or (not (str.eq (str.slice sl (const u64 0) (const u64 8)) "HTTP/1.1"))
+                (ne (str.byte_at sl (const u64 8)) (const u8 32))))
+      (do (return (call client_fail resp (const u32 0) (call hs_err_syntax) key)))
+      (do))
+    (let st_digits (str.slice sl (const u64 9) (const u64 3)))
+    (let sti (call parse_dec_u32 st_digits))
+    (if (or (lt sti (const i64 100)) (gt sti (const i64 999)))
+      (do (return (call client_fail resp (const u32 0) (call hs_err_syntax) key)))
+      (do))
+    (if (gt (str.len sl) (const u64 12)) (do
+      (if (ne (str.byte_at sl (const u64 12)) (const u8 32))
+        (do (return (call client_fail resp (cast wrap u32 sti) (call hs_err_syntax) key)))
+        (do)))
+      (do))
+    (let http_status (cast wrap u32 sti))
+    (if (ne http_status (const u32 101))
+      (do (return (call client_fail resp http_status (call hs_err_status) key)))
+      (do))
+    ;; Headers.
+    (let pos (add rl_end (const u64 2)))
+    (let upgrade_hdr "")
+    (let conn_hdr "")
+    (let accept_hdr "")
+    (let accept_count (const u32 0))
+    (let protocol "")
+    (let protocol_count (const u32 0))
+    (let extensions "")
+    (let ext_count (const u32 0))
+    (let syn_ok (const bool true))
+    (while (and syn_ok (lt pos hend)) (do
+      (let le (call find_crlf_from resp pos))
+      (if (or (eq le (const u64 18446744073709551615)) (gt le hend))
+        (do (set syn_ok (const bool false)))
+        (do
+          (let line (str.slice resp pos (sub le pos)))
+          (let ln (str.len line))
+          (let colon (call find_byte_from line (const u8 58) (const u64 0)))
+          (if (or (eq ln (const u64 0))
+                  (or (eq colon (const u64 18446744073709551615))
+                      (or (eq colon (const u64 0)) (eq colon (sub ln (const u64 1))))))
+            (do (set syn_ok (const bool false)))
+            (do
+              (let hname (str.slice line (const u64 0) colon))
+              (let hval (call trim_ows (str.slice line (add colon (const u64 1)) (sub ln (add colon (const u64 1))))))
+              (if (or (not (call valid_header_name hname)) (not (call valid_header_value hval)))
+                (do (set syn_ok (const bool false)))
+                (do
+                  (if (call ci_eq hname "upgrade")
+                    (do (set upgrade_hdr (if (eq (str.len upgrade_hdr) (const u64 0)) hval (str.concat upgrade_hdr (str.concat ", " hval)))))
+                    (do))
+                  (if (call ci_eq hname "connection")
+                    (do (set conn_hdr (if (eq (str.len conn_hdr) (const u64 0)) hval (str.concat conn_hdr (str.concat ", " hval)))))
+                    (do))
+                  (if (call ci_eq hname "sec-websocket-accept")
+                    (do (set accept_count (add accept_count (const u32 1))) (set accept_hdr hval))
+                    (do))
+                  (if (call ci_eq hname "sec-websocket-protocol")
+                    (do (set protocol_count (add protocol_count (const u32 1))) (set protocol hval))
+                    (do))
+                  (if (call ci_eq hname "sec-websocket-extensions")
+                    (do (set ext_count (add ext_count (const u32 1))) (set extensions hval))
+                    (do))))))
+          (set pos (add le (const u64 2)))))))
+    (if (not syn_ok)
+      (do (return (call client_fail resp http_status (call hs_err_syntax) key)))
+      (do))
+    (if (not (call token_list_has upgrade_hdr "websocket"))
+      (do (return (call client_fail resp http_status (call hs_err_upgrade) key)))
+      (do))
+    (if (not (call token_list_has conn_hdr "upgrade"))
+      (do (return (call client_fail resp http_status (call hs_err_connection) key)))
+      (do))
+    (if (ne accept_count (const u32 1))
+      (do (return (call client_fail resp http_status (call hs_err_accept) key)))
+      (do))
+    (let expected (call accept_key key))
+    (if (not (str.eq accept_hdr expected))
+      (do (return (call client_fail resp http_status (call hs_err_accept) key)))
+      (do))
+    (let chosen_proto "")
+    (if (ne protocol_count (const u32 0)) (do
+      (if (gt protocol_count (const u32 1))
+        (do (return (call client_fail resp http_status (call hs_err_protocol) key)))
+        (do))
+      (set chosen_proto protocol)
+      (if (not (call token_list_has_exact want_sub chosen_proto))
+        (do (return (call client_fail resp http_status (call hs_err_protocol) key)))
+        (do)))
+      (do))
+    (if (gt (str.len extensions) (const u64 0))
+      (do
+        (if (or (not offer_deflate) (gt ext_count (const u32 1)))
+          (do (return (call client_fail resp http_status (call hs_err_extension) key)))
+          (do))
+        (let eneg (call parse_deflate_response extensions))
+        (if (not (get eneg accepted))
+          (do (return (call client_fail resp http_status (call hs_err_extension) key)))
+          (do))
+        ;; Window bits in a response must not exceed what the client offered
+        ;; when the offer constrained them.
+        (let rs (get eneg server_wb))
+        (let rc (get eneg client_wb))
+        (if (and (gt off_swb (const u32 0))
+                 (and (lt off_swb (const u32 15)) (gt rs off_swb)))
+          (do (return (call client_fail resp http_status (call hs_err_extension) key)))
+          (do))
+        (if (and (gt off_cwb (const u32 0))
+                 (and (lt off_cwb (const u32 15)) (gt rc off_cwb)))
+          (do (return (call client_fail resp http_status (call hs_err_extension) key)))
+          (do))
+        (return (call hs_result_ok "" "" key expected chosen_proto extensions eneg resp head_len)))
+      (do
+        (let noneg (make deflate_neg
+          (field accepted (const bool false))
+          (field header "")
+          (field server_no_context (const bool false))
+          (field client_no_context (const bool false))
+          (field server_wb (const u32 15))
+          (field client_wb (const u32 15))))
+        (return (call hs_result_ok "" "" key expected chosen_proto extensions noneg resp head_len)))))
+
+  (fn handshake_client_parse
+    (params (resp string) (key string))
+    (ret ws_handshake)
+    (effects alloc)
+    (return (call handshake_client_parse_opts resp key (call client_opts_default))))
+
+)
