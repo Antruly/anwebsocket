@@ -63,12 +63,14 @@
       (return ""))
       (do))
     (let produced (cast wrap u64 r))
-    (let res (bytes.to_string out_h))
-    (bytes.free out_h)
-    ;; Strip the 00 00 ff ff tail emitted by Z_SYNC_FLUSH.
+    ;; Strip the 00 00 ff ff tail emitted by Z_SYNC_FLUSH by truncating the
+    ;; buffer and transferring ownership with take_string (no extra copies).
     (let keep (sub produced (const u64 4)))
-    (if (gt keep (str.len res)) (do (set keep (str.len res))) (do))
-    (return (str.slice res (const u64 0) keep)))
+    (if (gt keep (bytes.len out_h)) (do (set keep (bytes.len out_h))) (do))
+    (let okt (bytes.truncate out_h keep))
+    (let res (bytes.take_string out_h))
+    (bytes.free out_h)
+    (return res))
 
   ;; Inflate one message.  `data` is the frame payload without the sync-flush
   ;; tail; the tail is appended here.  Output is bounded by max_out.
@@ -79,10 +81,8 @@
     (let n (str.len data))
     (let in_h (bytes.new (add n (const u64 8))))
     (let a (bytes.append_str in_h data))
-    (let b0 (bytes.append_u8 in_h (const u32 0)))
-    (let b1 (bytes.append_u8 in_h (const u32 0)))
-    (let b2 (bytes.append_u8 in_h (const u32 255)))
-    (let b3 (bytes.append_u8 in_h (const u32 255)))
+    (let b0 (bytes.append2_u8 in_h (const u32 0) (const u32 0)))
+    (let b1 (bytes.append2_u8 in_h (const u32 255) (const u32 255)))
     (let r (unsafe (call.extern anwebsocket inflate_msg ctx in_h (cast wrap i64 max_out))))
     (bytes.free in_h)
     (if (lt r (const i64 0)) (do
@@ -98,6 +98,88 @@
     (let res (bytes.take_string out_h))
     (bytes.free out_h)
     (return (make inflate_result (field ok (const bool true)) (field data res))))
+
+  ;; Copy `data` into a reusable bytes staging handle with length exactly
+  ;; `str.len(data)`.  After the first grow, later calls are a single memmove.
+  (fn buf_set_str
+    (params (h i64) (data string))
+    (ret u64)
+    (effects alloc)
+    (let n (str.len data))
+    (let cur (bytes.len h))
+    (if (gt cur n) (do
+      (let okt (bytes.truncate h n))
+      (let okc (bytes.copy_from_str h (const u64 0) data (const u64 0) n)))
+      (do
+        (if (lt cur n) (do
+          (let oka (bytes.append_range h data cur n))
+          (let okp (bytes.copy_from_str h (const u64 0) data (const u64 0) cur)))
+          (do
+            (let okf (bytes.copy_from_str h (const u64 0) data (const u64 0) n))))))
+    (return n))
+
+  ;; Compress one message into a reusable output bytes handle.  Returns the
+  ;; compressed length (with the RFC 7692 sync-flush tail stripped), or
+  ;; U64_MAX on bridge error.  The result is bytes.as_string(out_h, 0, len).
+  (fn compress_message_buf
+    (params (ctx i64) (data string) (in_h i64) (out_h i64))
+    (ret u64)
+    (effects alloc)
+    (let n (call buf_set_str in_h data))
+    (let r (unsafe (call.extern anwebsocket deflate_msg ctx in_h out_h)))
+    (if (lt r (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (let produced (cast wrap u64 r))
+    (if (lt produced (const u64 4)) (do
+      (let okt0 (bytes.truncate out_h (const u64 0)))
+      (return (const u64 0)))
+      (do))
+    (let keep (sub produced (const u64 4)))
+    (if (gt keep (bytes.len out_h)) (do (set keep (bytes.len out_h))) (do))
+    (let okt1 (bytes.truncate out_h keep))
+    (return keep))
+
+  ;; Inflate one message into a reusable output bytes handle (`out_h` capacity
+  ;; grows via bytes.reserve on demand).  Returns the output length or U64_MAX
+  ;; on bridge error.  The result is bytes.as_string(out_h, 0, len).
+  (fn decompress_message_buf
+    (params (ctx i64) (data string) (in_h i64) (out_h i64) (max_out u64))
+    (ret u64)
+    (effects alloc)
+    (let n (call buf_set_str in_h data))
+    (let b0 (bytes.append2_u8 in_h (const u32 0) (const u32 0)))
+    (let b1 (bytes.append2_u8 in_h (const u32 255) (const u32 255)))
+    (let r (unsafe (call.extern anwebsocket inflate_msg ctx in_h (cast wrap i64 max_out))))
+    (if (lt r (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (let out_n (cast wrap u64 r))
+    (let okr (bytes.reserve out_h (add out_n (const u64 1))))
+    (let cp (unsafe (call.extern anwebsocket inflate_copy ctx out_h)))
+    (if (lt cp (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (return out_n))
+
+  ;; Low-level reusable-buffer variants that take/return spans over bytes
+  ;; handles directly (no input copy).  `deflate_into` leaves the raw
+  ;; Z_SYNC_FLUSH output including its 00 00 ff ff tail in `out_h` and returns
+  ;; its length (U64_MAX on error).  `inflate_into` consumes such a buffer and
+  ;; writes the decompressed bytes into `out_h` (length = return value).
+  (fn deflate_into
+    (params (ctx i64) (in_h i64) (out_h i64))
+    (ret u64)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket deflate_msg ctx in_h out_h)))
+    (if (lt r (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (return (cast wrap u64 r)))
+
+  (fn inflate_into
+    (params (ctx i64) (in_h i64) (out_h i64) (max_out u64))
+    (ret u64)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket inflate_msg ctx in_h (cast wrap i64 max_out))))
+    (if (lt r (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (let out_n (cast wrap u64 r))
+    (let okr (bytes.reserve out_h (add out_n (const u64 1))))
+    (let cp (unsafe (call.extern anwebsocket inflate_copy ctx out_h)))
+    (if (lt cp (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (return out_n))
 
   ;; Message-mode convenience helpers that create/free a fresh context per
   ;; message (equivalent to no_context_takeover) for callers that do not need
