@@ -18,7 +18,7 @@
 - RFC 7692 permessage-deflate 协商与原始 DEFLATE 流，支持上下文 takeover /
   no-context-takeover 语义以及解压输出上限。
 - 句柄式、无闭包的 AnLang API，带 pinned 零拷贝事件队列、原地 `bytes` 句柄
-  span API（`mask_inplace_pat`、`ws_recv_bytes`、`write_frame_range_at`、
+  span API（`mask_inplace_pat`/`mask_inplace_fast`、`ws_recv_bytes`、`write_frame_range_at`、
   `parse_frame_bytes`）及可复用 deflate 缓冲。
 - SHA-1 通过 OpenSSL EVP，Base64 通过 `std.codec`，DEFLATE 通过 zlib 与小型 FFI
   桥接层（`ffi/`）；不手写哈希或压缩算法。
@@ -193,11 +193,16 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
   `state_finish`、`valid`、`validate_range`。
 - `mask.anl`：`key_from_header`、`key_from_bytes`、`pat_handle_new`、
   `mask_pattern_set`、`mask_inplace_pat`、`mask_inplace`、`mask_copy_pat`、
-  `mask_copy`、`mask_copy_phase`、`mask_copy_vec4`、`mask_copy_simd32`。
+  `mask_copy`、`mask_copy_phase`、`mask_copy_vec4`、`mask_copy_simd32`，以及
+  对齐感知热路径 `mask_buf_align`、`mask_inplace_pat_aligned`、
+  `mask_inplace_pat_fast`、`mask_inplace_pat_gap0`、`mask_inplace_pat_gap16`、
+  `mask_inplace_fast`（每个缓冲只查询一次基址对齐，再用
+  `bytes.xor_pattern_unchecked` 处理对齐中段）。
 - `deflate.anl`：`zlib_deflate_new/free`、`zlib_inflate_new/free`、
   `compress_message`、`decompress_message`、`compress_once`、`decompress_once`、
   `compress_message_buf`、`decompress_message_buf`、`deflate_into`、
-  `inflate_into`。
+  `inflate_into`；桥接层使用 zlib `memLevel=4`，解压时在一次调用内直接写入
+  预分配的 bytes 句柄（容量不足才回退到上下文缓冲）。
 
 ## 测试 CLI
 
@@ -244,31 +249,29 @@ Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 基准（摘要）
 
-在 Intel Core Ultra 5 125H 上，使用 `REPEATS=3 ROUNDS=15 BENCH_CPU=2
-./tests/bench/run_bench.sh`、`taskset -c 2`，报告中位数 / 最小值（ns/op；
-运行时其它后台负载占用了 0–7 核，故选择当时最空闲的 P-core 2，驱动默认仍为
-core 0）。完整口径、公平性说明、RSS 列与瓶颈分析见
+在 Intel Core Ultra 5 125H 上（powersave 调频，宿主负载均值约 5.8），使用
+`REPEATS=3 ROUNDS=15 BENCH_CPU=4 ./tests/bench/run_bench.sh`、`taskset -c 4`，
+报告中位数 / 最小值（ns/op）。完整口径、公平性说明、RSS 列与瓶颈分析见
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 | 负载 | uWS 中位/最小 | anwebsocket native 中位/最小 | native 吞吐 | native / uWS |
 | --- | ---: | ---: | ---: | ---: |
-| mask_unmask_1k | 14.283 / 11.296 ns | 18.154 / 15.405 ns | 56406.3 MB/s | 0.79x |
-| mask_unmask_64k | 1407.580 / 1204.220 ns | 1356.504 / 1165.448 ns | 48312.4 MB/s | 1.04x |
-| frame_parse_small | 7.788 / 6.637 ns/frame | 3.512 / 2.998 ns/frame | 3.51 ns/frame | 2.22x |
-| text_utf8_1k | 49.092 / 41.859 ns | 16.077 / 13.770 ns | 63694.8 MB/s | 3.05x |
-| text_utf8_64k | 2152.682 / 1899.105 ns | 693.303 / 608.007 ns | 94527.3 MB/s | 3.10x |
-| echo_roundtrip_1k | 73.398 / 61.282 ns | 58.045 / 49.380 ns | 17641.4 MB/s | 1.26x |
-| echo_roundtrip_64k | 6108.915 / 5202.273 ns | 4231.587 / 3595.062 ns | 15487.3 MB/s | 1.44x |
-| fragment_reassembly_64k | 6478.663 / 5404.900 ns | 2507.262 / 2105.775 ns | 26138.5 MB/s | 2.58x |
-| permessage_deflate_4k | 15307.920 / 13071.220 ns | 15281.105 / 13054.962 ns | 268.0 MB/s | 1.00x |
+| mask_unmask_1k | 16.437 / 14.220 ns | 12.854 / 11.567 ns | 79661.0 MB/s | 1.28x |
+| mask_unmask_64k | 1697.015 / 1622.577 ns | 1638.944 / 1564.948 ns | 39986.7 MB/s | 1.04x |
+| frame_parse_small | 9.466 / 8.837 ns/frame | 4.213 / 3.941 ns/frame | 4.21 ns/frame | 2.25x |
+| text_utf8_1k | 59.254 / 55.376 ns | 19.374 / 18.346 ns | 52854.9 MB/s | 3.06x |
+| text_utf8_64k | 2691.877 / 2453.316 ns | 850.370 / 798.871 ns | 77067.6 MB/s | 3.17x |
+| echo_roundtrip_1k | 88.809 / 83.436 ns | 64.123 / 60.564 ns | 15969.4 MB/s | 1.38x |
+| echo_roundtrip_64k | 7301.250 / 7011.254 ns | 4504.587 / 4231.225 ns | 14548.7 MB/s | 1.62x |
+| fragment_reassembly_64k | 7307.496 / 6555.675 ns | 3328.975 / 2835.456 ns | 19686.5 MB/s | 2.20x |
+| permessage_deflate_4k | 18575.193 / 17604.702 ns | 16082.792 / 15276.188 ns | 254.7 MB/s | 1.15x |
 
-第一阶段 **8/9 负载 ≥ 1.0×**（parse、两个 UTF-8 尺寸、echo 1 KiB/64 KiB 与
-分片重组达到 1.2×+；deflate 持平 1.00×，mask 64 KiB 为 1.04×），但因
-1 KiB 掩码仍为 0.79× 而**未全面达标**：`bytes.xor_pattern` 原语生成单累加器
-32 字节 XOR 循环并带每次调用的句柄/范围校验，而 uWebSockets 的常量长度模板
-展开为四个独立 ymm 累加器且无边界检查。第二阶段（领先 HttpArena 最顶实现
-30%）**未测量/未达到**（未构建运行 Proa/ntex/tako 等框架）。各负载峰值 RSS
-均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+第一阶段 **9/9 负载 ≥ 1.0×**：1 KiB 掩码由 0.79× 提升到 1.28×，deflate 由
+1.00× 提升到 1.15×，其中 7 项达到 ≥ 1.2×。剩余差距是 64 KiB 掩码（1.04×）：
+它受实测原地读写内存带宽限制（约 1.5 µs 下限，同核普通 64 KiB `memcpy` 循环
+也在该水平）。第二阶段（领先 HttpArena 最顶实现 30%）**未测量/未达到**（未
+构建运行 Proa/ntex/tako 等框架）。各负载峰值 RSS 均低于 uWS，详见
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 贡献与许可
 

@@ -20,7 +20,7 @@ provide a server; callers feed received bytes and transmit produced bytes.
 - RFC 7692 permessage-deflate negotiation and raw DEFLATE streams with
   context-takeover/no-context-takeover semantics and bounded inflation.
 - Handle-based, closure-free AnLang API with a pinned zero-copy event queue,
-  in-place `bytes` handle span APIs (`mask_inplace_pat`, `ws_recv_bytes`,
+  in-place `bytes` handle span APIs (`mask_inplace_pat`/`mask_inplace_fast`, `ws_recv_bytes`,
   `write_frame_range_at`, `parse_frame_bytes`) and reusable deflate buffers.
 - SHA-1 via OpenSSL EVP and Base64 via `std.codec`; DEFLATE via zlib through a
   small bridge (`ffi/`). No hash or compression algorithm is hand-written.
@@ -208,11 +208,16 @@ These modules are usable directly:
   `state_finish`, `valid`, `validate_range`.
 - `mask.anl`: `key_from_header`, `key_from_bytes`, `pat_handle_new`,
   `mask_pattern_set`, `mask_inplace_pat`, `mask_inplace`, `mask_copy_pat`,
-  `mask_copy`, `mask_copy_phase`, `mask_copy_vec4`, `mask_copy_simd32`.
+  `mask_copy`, `mask_copy_phase`, `mask_copy_vec4`, `mask_copy_simd32`;
+  alignment-aware hot paths `mask_buf_align`, `mask_inplace_pat_aligned`,
+  `mask_inplace_pat_fast`, `mask_inplace_pat_gap0`, `mask_inplace_pat_gap16`
+  and `mask_inplace_fast` (query a buffer's base alignment once, then XOR an
+  aligned middle with `bytes.xor_pattern_unchecked`).
 - `deflate.anl`: `zlib_deflate_new/free`, `zlib_inflate_new/free`,
   `compress_message`, `decompress_message`, `compress_once`, `decompress_once`,
   `compress_message_buf`, `decompress_message_buf`, `deflate_into`,
-  `inflate_into`.
+  `inflate_into`; the bridge uses zlib `memLevel=4` and inflates directly into
+  a pre-sized output handle in one call (falling back to its context buffer).
 
 ## Test CLI
 
@@ -261,34 +266,33 @@ upstream Autobahn runner not being executed here).
 
 ## Benchmarks (summary)
 
-Measured with `REPEATS=3 ROUNDS=15 BENCH_CPU=2 ./tests/bench/run_bench.sh`
-on an Intel Core Ultra 5 125H, `taskset -c 2`, median / min ns per operation
-(core 2 was the least-loaded P-core during the run; the driver defaults to core
-0). Full methodology, fairness notes, RSS columns and bottleneck analysis are
-in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured with `REPEATS=3 ROUNDS=15 BENCH_CPU=4 ./tests/bench/run_bench.sh`
+on an Intel Core Ultra 5 125H (powersave governor, host load average ~5.8),
+`taskset -c 4`, median / min ns per operation. Full methodology, fairness
+notes, RSS columns and bottleneck analysis are in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 | Workload | uWS median/min | anwebsocket native median/min | native throughput | native / uWS |
 | --- | ---: | ---: | ---: | ---: |
-| mask_unmask_1k | 14.283 / 11.296 ns | 18.154 / 15.405 ns | 56406.3 MB/s | 0.79x |
-| mask_unmask_64k | 1407.580 / 1204.220 ns | 1356.504 / 1165.448 ns | 48312.4 MB/s | 1.04x |
-| frame_parse_small | 7.788 / 6.637 ns/frame | 3.512 / 2.998 ns/frame | 3.51 ns/frame | 2.22x |
-| text_utf8_1k | 49.092 / 41.859 ns | 16.077 / 13.770 ns | 63694.8 MB/s | 3.05x |
-| text_utf8_64k | 2152.682 / 1899.105 ns | 693.303 / 608.007 ns | 94527.3 MB/s | 3.10x |
-| echo_roundtrip_1k | 73.398 / 61.282 ns | 58.045 / 49.380 ns | 17641.4 MB/s | 1.26x |
-| echo_roundtrip_64k | 6108.915 / 5202.273 ns | 4231.587 / 3595.062 ns | 15487.3 MB/s | 1.44x |
-| fragment_reassembly_64k | 6478.663 / 5404.900 ns | 2507.262 / 2105.775 ns | 26138.5 MB/s | 2.58x |
-| permessage_deflate_4k | 15307.920 / 13071.220 ns | 15281.105 / 13054.962 ns | 268.0 MB/s | 1.00x |
+| mask_unmask_1k | 16.437 / 14.220 ns | 12.854 / 11.567 ns | 79661.0 MB/s | 1.28x |
+| mask_unmask_64k | 1697.015 / 1622.577 ns | 1638.944 / 1564.948 ns | 39986.7 MB/s | 1.04x |
+| frame_parse_small | 9.466 / 8.837 ns/frame | 4.213 / 3.941 ns/frame | 4.21 ns/frame | 2.25x |
+| text_utf8_1k | 59.254 / 55.376 ns | 19.374 / 18.346 ns | 52854.9 MB/s | 3.06x |
+| text_utf8_64k | 2691.877 / 2453.316 ns | 850.370 / 798.871 ns | 77067.6 MB/s | 3.17x |
+| echo_roundtrip_1k | 88.809 / 83.436 ns | 64.123 / 60.564 ns | 15969.4 MB/s | 1.38x |
+| echo_roundtrip_64k | 7301.250 / 7011.254 ns | 4504.587 / 4231.225 ns | 14548.7 MB/s | 1.62x |
+| fragment_reassembly_64k | 7307.496 / 6555.675 ns | 3328.975 / 2835.456 ns | 19686.5 MB/s | 2.20x |
+| permessage_deflate_4k | 18575.193 / 17604.702 ns | 16082.792 / 15276.188 ns | 254.7 MB/s | 1.15x |
 
-Stage 1 is **8/9 workloads >= 1.0x** (target 1.2x+ met on parse, both UTF-8
-sizes, echo 1 KiB/64 KiB and fragment reassembly; deflate is at parity and
-mask 64 KiB is 1.04x). It is **not fully met** because masking 1 KiB remains
-0.79x: the `bytes.xor_pattern` primitive emits a single-accumulator 32-byte
-XOR loop with per-call handle/range validation, while uWebSockets' constant
-length template is unrolled with four independent ymm accumulators and no
-bounds checks. Stage 2 (30% beyond the top HttpArena frameworks) was **not
-measured/achieved**; no leaderboard frameworks were run. Peak RSS is lower for
-anwebsocket on every workload (see `docs/BENCHMARKS.md`). Remaining gaps and
-missing primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Stage 1 is **9/9 workloads >= 1.0x**: 1 KiB masking improved from 0.79x to
+1.28x, deflate from 1.00x to 1.15x, and seven workloads are at >= 1.2x. The
+remaining target gap is 64 KiB masking (1.04x), which is limited by the measured
+in-place read+write memory bandwidth (~1.5 µs floor, also the time of a plain
+64 KiB `memcpy` loop on the same core). Stage 2 (30% beyond the top HttpArena
+frameworks) was **not measured/achieved**; no leaderboard frameworks were run.
+Peak RSS is lower for anwebsocket on every workload (see
+`docs/BENCHMARKS.md`). Remaining gaps and missing primitives are documented in
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Contributing and licence
 

@@ -92,10 +92,12 @@ helpers. `src/mask.anl` provides masking/unmasking.
   may interleave; the final frame reassembles payloads into one
   `message_complete` event. Unmasked single-frame payloads are delivered as
   zero-copy string views; masked frames are unmasked into a new string.
-- Masking implementation: `src/mask.anl` provides a zero-key fast path, a
-  u32-vector batch path (`vec.append_u32_4` + `vec.slice_to_string_u32`, used
-  by `mask_copy_phase`), an 8-byte unrolled word helper, and a u8x32 SIMD
-  comparison path; tests cross-check all paths.
+- Masking implementation: `src/mask.anl` provides a zero-key fast path, an
+  in-place `bytes` path (`bytes.xor_pattern_unchecked` with a 32-byte-aligned
+  middle span and helper-handled short edges selected from the cached buffer
+  base alignment), 8-byte and u32-vector legacy copy paths, and a u8x32 SIMD
+  comparison path; tests cross-check all paths, including odd offsets,
+  lengths and bounds errors.
 - Close payloads (`parse_close_payload`): empty payload is valid and reports
   code `1005` (no status code present); length 1 is invalid; length ≥2 carries
   a big-endian code and UTF-8 reason. Valid received/sendable codes are
@@ -154,7 +156,11 @@ spans. Events: `ev_message_start(1)`, `ev_fragment(2)`,
 
 Implemented with raw DEFLATE/INFLATE streams from zlib through
 `ffi/anwebsocket_bridge.c`; the bridge keeps per-connection `z_stream` contexts
-when context takeover is negotiated and never reallocates AnLang buffers.
+when context takeover is negotiated and never reallocates AnLang buffers. The
+deflate stream uses zlib `memLevel=4` (a cache-friendly hash-table tradeoff
+that keeps output sizes essentially unchanged); inflate can write directly into
+a pre-sized output `bytes` handle's capacity in one bridge call, falling back to
+its reusable context buffer plus one copy when capacity is insufficient.
 
 - Negotiation (`negotiate_deflate_server` / `parse_deflate_response`):
   - accepts `permessage-deflate` offers with `server_no_context_takeover`,

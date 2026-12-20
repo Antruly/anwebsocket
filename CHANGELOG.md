@@ -42,11 +42,21 @@ Commits; while pre-1.0, releases increment the minor version.
 
 ### Changed
 
-- Masking/unmasking now has in-place `bytes` handle APIs backed by primitive v3
-  `bytes.xor_pattern`: `pat_handle_new`, `mask_pattern_set`,
-  `mask_inplace_pat`, `mask_inplace`, `mask_copy_pat`. The legacy string APIs
-  (`mask_copy`, `mask_copy_phase`, `mask_copy_vec4`, `mask_copy_simd32`) stay
-  compatible and use the fast path.
+- Masking/unmasking now uses primitive v4 `bytes.xor_pattern_unchecked` with
+  alignment-aware splitting: `mask_buf_align` queries a buffer's base alignment
+  once and the prepared paths (`mask_inplace_pat_gap0`,
+  `mask_inplace_pat_gap16`, `mask_inplace_pat_aligned`, `mask_inplace_pat_fast`,
+  `mask_inplace_fast`) run an aligned AVX2 middle span with cache-line-safe
+  short edges. The safe `mask_inplace_pat`/`mask_inplace` APIs keep one
+  handle/range validation pass and fall back to the unaligned helper for other
+  offsets. Existing in-place APIs (`pat_handle_new`, `mask_pattern_set`,
+  `mask_copy_pat`) and legacy string APIs (`mask_copy`, `mask_copy_phase`,
+  `mask_copy_vec4`, `mask_copy_simd32`) remain compatible.
+- The FFI bridge adds a small alignment query (`anws_align_gap`) over the
+  documented bytes handle layout and switches deflate contexts to zlib
+  `memLevel=4`; `inflate_into`/`decompress_message_buf` now inflate directly
+  into the output handle in one bridge call, with a context-buffer fallback
+  when capacity is too small.
 - Frame APIs gained caller-buffer spans: `parse_frame_bytes`,
   `write_frame_range_at`, `append_frame_range`/`append_frame_string`; masked
   client frame encoding now masks in place inside the output bytes buffer.
@@ -60,7 +70,10 @@ Commits; while pre-1.0, releases increment the minor version.
 - permessage-deflate gained reusable-buffer entry points
   (`deflate_into`, `inflate_into`, `compress_message_buf`,
   `decompress_message_buf`) and no longer copies through `str.slice` in
-  `compress_message`.
+  `compress_message`. `anws_inflate_to_buf` decodes directly into a pre-sized
+  handle capacity and reports a fallback sentinel only when growth is needed.
+- `tests/logic_test.anl` adds aligned/edge mask-path coverage, bounds-error
+  checks and a deflate output-capacity fallback test.
 - `scripts/build_anl.sh` now keeps `-march=native` when adding `-O3`, so native
   and baseline builds actually use their documented CPU flags.
 - Benchmark driver adds `BENCH_CPU` core selection, `BENCH_INDEX` single
