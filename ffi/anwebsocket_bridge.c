@@ -40,6 +40,19 @@ static int64_t anws_copy_out(const uint8_t *src, int64_t n, int64_t out_h) {
   return n;
 }
 
+/*
+ * Return the number of bytes from `data + off` to the next 32-byte boundary.
+ * Used by the AnLang masking path to split a range into an unaligned prefix,
+ * an aligned SIMD middle span and a short tail so 32-byte vector loads do not
+ * cross cache lines.  No buffer memory is modified or reallocated.
+ */
+int64_t anws_align_gap(int64_t h, int64_t off) {
+  AnwsBufHdr *b = anws_hdr(h);
+  if (!b || !b->data || off < 0) return 0;
+  uintptr_t addr = (uintptr_t)b->data + (uintptr_t)off;
+  return (int64_t)((32u - (unsigned)(addr & 31u)) & 31u);
+}
+
 int64_t anws_sha1(int64_t in_h, int64_t out_h) {
   AnwsBufHdr *in = anws_hdr(in_h);
   AnwsBufHdr *out = anws_hdr(out_h);

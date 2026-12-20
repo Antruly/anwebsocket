@@ -10,6 +10,12 @@
       (ret c-int64)
       (effects alloc)
       (unwind none))
+    (fn align_gap
+      (symbol "anws_align_gap")
+      (params (h c-int64) (off c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
     (fn deflate_new
       (symbol "anws_deflate_new")
       (params (window_bits c-int64) (level c-int64))

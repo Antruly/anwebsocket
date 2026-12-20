@@ -100,13 +100,171 @@
     (let ok (bytes.store_u64_le pat_h (const u64 0) v))
     (return (bytes.as_string pat_h (const u64 0) (const u64 4))))
 
-  ;; XOR [off, off+len) in place with a prepared 4-byte pattern string.
+  ;; Common in-place implementation.  The 32-byte AVX2 helper is fastest when
+  ;; the destination is 32-byte aligned: malloc-backed bytes handles are only
+  ;; 16-byte aligned, so every other 32-byte load/store crosses a 64-byte
+  ;; cache line.  For the two common alignments (data+off already 32-byte
+  ;; aligned, or 16 bytes before the next boundary) split the range into a
+  ;; short edge handled by the same helper (scalar, cache-line safe) and an
+  ;; aligned middle.  Other offsets fall back to the unaligned unchecked path.
+  (fn mask_inplace_core
+    (inline)
+    (params (h i64) (off u64) (len u64) (pat string)
+            (base_mod u64) (check bool))
+    (ret bool)
+    (effects alloc)
+    (if check (do
+      (if (le h (const i64 0)) (do (return (const bool false))) (do))
+      (let n (bytes.len h))
+      (if (or (gt off n) (gt len (sub n off)))
+        (do (return (const bool false)))
+        (do)))
+      (do))
+    (let plen (str.len pat))
+    (if (or (eq len (const u64 0)) (eq plen (const u64 0)))
+      (do (return (const bool true)))
+      (do))
+    (if (or (ne plen (const u64 4)) (lt len (const u64 64)))
+      (do (return (bytes.xor_pattern_unchecked h off len pat)))
+      (do))
+    (let gap (band (sub (const u64 32)
+                        (band (add base_mod off) (const u64 31)))
+                   (const u64 31)))
+    (if (eq gap (const u64 0)) (do
+      (let mainlen0 (band len (const u64 18446744073709551584)))
+      (if (gt mainlen0 (const u64 0)) (do
+        (let okm0 (bytes.xor_pattern_unchecked h off mainlen0 pat)))
+        (do))
+      (let taillen0 (sub len mainlen0))
+      (if (gt taillen0 (const u64 0)) (do
+        (let okt0 (bytes.xor_pattern_unchecked h (add off mainlen0) taillen0 pat)))
+        (do))
+      (return (const bool true)))
+      (do))
+    (if (eq gap (const u64 16)) (do
+      (let okp16 (bytes.xor_pattern_unchecked h off (const u64 16) pat))
+      (let rest16 (sub len (const u64 16)))
+      (let mainlen16 (band rest16 (const u64 18446744073709551584)))
+      (let moff16 (add off (const u64 16)))
+      (if (gt mainlen16 (const u64 0)) (do
+        (let okm16 (bytes.xor_pattern_unchecked h moff16 mainlen16 pat)))
+        (do))
+      (let taillen16 (sub rest16 mainlen16))
+      (if (gt taillen16 (const u64 0)) (do
+        (let okt16 (bytes.xor_pattern_unchecked h (add moff16 mainlen16) taillen16 pat)))
+        (do))
+      (return (const bool true)))
+      (do))
+    (return (bytes.xor_pattern_unchecked h off len pat)))
+
+  ;; Prepared gap-specialised paths: the caller guarantees a valid handle and
+  ;; in-range span, and that `data + off` is already 32-byte aligned (gap0) or
+  ;; 16 bytes before a 32-byte boundary (gap16).  Used by long-lived buffers
+  ;; whose slot offsets are multiples of 32 and whose base alignment was
+  ;; queried once with mask_buf_align.
+  (fn mask_inplace_pat_gap0
+    (inline)
+    (params (h i64) (off u64) (len u64) (pat string))
+    (ret bool)
+    (effects alloc)
+    (let plen (str.len pat))
+    (if (or (eq len (const u64 0)) (eq plen (const u64 0)))
+      (do (return (const bool true)))
+      (do))
+    (if (or (ne plen (const u64 4)) (lt len (const u64 64)))
+      (do (return (bytes.xor_pattern_unchecked h off len pat)))
+      (do))
+    (let mainlen (band len (const u64 18446744073709551584)))
+    (if (gt mainlen (const u64 0)) (do
+      (let okm (bytes.xor_pattern_unchecked h off mainlen pat)))
+      (do))
+    (let taillen (sub len mainlen))
+    (if (gt taillen (const u64 0)) (do
+      (let okt (bytes.xor_pattern_unchecked h (add off mainlen) taillen pat)))
+      (do))
+    (return (const bool true)))
+
+  (fn mask_inplace_pat_gap16
+    (inline)
+    (params (h i64) (off u64) (len u64) (pat string))
+    (ret bool)
+    (effects alloc)
+    (let plen (str.len pat))
+    (if (or (eq len (const u64 0)) (eq plen (const u64 0)))
+      (do (return (const bool true)))
+      (do))
+    (if (or (ne plen (const u64 4)) (lt len (const u64 64)))
+      (do (return (bytes.xor_pattern_unchecked h off len pat)))
+      (do))
+    (let okp (bytes.xor_pattern_unchecked h off (const u64 16) pat))
+    (let rest (sub len (const u64 16)))
+    (let mainlen (band rest (const u64 18446744073709551584)))
+    (let moff (add off (const u64 16)))
+    (if (gt mainlen (const u64 0)) (do
+      (let okm (bytes.xor_pattern_unchecked h moff mainlen pat)))
+      (do))
+    (let taillen (sub rest mainlen))
+    (if (gt taillen (const u64 0)) (do
+      (let okt (bytes.xor_pattern_unchecked h (add moff mainlen) taillen pat)))
+      (do))
+    (return (const bool true)))
+
+  ;; Base data-pointer alignment (mod 32) of a bytes handle.  Query once per
+  ;; buffer and pass it to the `*_aligned`/`*_fast` helpers to avoid a foreign
+  ;; call on every frame.
+  (fn mask_buf_align
+    (params (h i64))
+    (ret u64)
+    (effects alloc)
+    (if (le h (const i64 0)) (do (return (const u64 0))) (do))
+    (let g (cast wrap u64
+      (unsafe (call.extern anwebsocket align_gap h (const i64 0)))))
+    (return (band (sub (const u64 32) g) (const u64 31))))
+
+  ;; XOR [off, off+len) in place with a prepared 4-byte pattern string and a
+  ;; cached base alignment (data pointer mod 32).
+  (fn mask_inplace_pat_aligned
+    (inline)
+    (params (h i64) (off u64) (len u64) (pat string) (base_mod u64))
+    (ret bool)
+    (effects alloc)
+    (return (call mask_inplace_core h off len pat base_mod (const bool true))))
+
+  ;; Prepared hot-path variant: the caller guarantees `h` is a valid bytes
+  ;; handle, `base_mod` equals `mask_buf_align(h)`, and `[off, off+len)` is in
+  ;; bounds.  This skips the repeated range validation on every frame.
+  (fn mask_inplace_pat_fast
+    (inline)
+    (params (h i64) (off u64) (len u64) (pat string) (base_mod u64))
+    (ret bool)
+    (effects alloc)
+    (return (call mask_inplace_core h off len pat base_mod (const bool false))))
+
+  ;; XOR [off, off+len) in place with a prepared 4-byte pattern string.  The
+  ;; buffer alignment is queried once per call; prefer the aligned variant in
+  ;; hot loops that reuse a buffer.
   (fn mask_inplace_pat
     (inline)
     (params (h i64) (off u64) (len u64) (pat string))
     (ret bool)
     (effects alloc)
-    (return (bytes.xor_pattern h off len pat)))
+    (let bm (call mask_buf_align h))
+    (return (call mask_inplace_core h off len pat bm (const bool true))))
+
+  ;; Prepared variant of mask_inplace: caller guarantees a valid handle/range
+  ;; and passes the cached `mask_buf_align(h)` value.
+  (fn mask_inplace_fast
+    (inline)
+    (params (h i64) (off u64) (len u64) (mk u32) (phase u32)
+            (pat_h i64) (base_mod u64))
+    (ret bool)
+    (effects alloc)
+    (if (or (eq len (const u64 0)) (eq mk (const u32 0)))
+      (do (return (const bool true)))
+      (do))
+    (if (le h (const i64 0)) (do (return (const bool false))) (do))
+    (let pat (call mask_pattern_set pat_h mk phase))
+    (return (call mask_inplace_core h off len pat base_mod (const bool false))))
 
   ;; In-place masking with a key in wire order and a starting byte phase.
   ;; A zero key is the identity and is skipped without touching the buffer.
@@ -118,8 +276,12 @@
     (if (or (eq len (const u64 0)) (eq mk (const u32 0)))
       (do (return (const bool true)))
       (do))
+    (if (le h (const i64 0)) (do (return (const bool false))) (do))
     (let pat (call mask_pattern_set pat_h mk phase))
-    (return (bytes.xor_pattern h off len pat)))
+    (let bm (if (lt len (const u64 64))
+               (const u64 0)
+               (call mask_buf_align h)))
+    (return (call mask_inplace_core h off len pat bm (const bool true))))
 
   ;; Mask/unmask copy using a caller-supplied pattern scratch handle.  Writes
   ;; directly into a bytes builder (one memcpy + in-place SIMD XOR) and
