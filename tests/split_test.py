@@ -62,6 +62,18 @@ def test_stream(name, opts, stream):
             if bad <= 3:
                 print("  mismatch %s #%d: %r != %r" % (name, idx, summary(r), base))
     check(bad == 0, "%s: %d/%d splits differ" % (name, bad, len(sessions) - 1))
+    # The in-place bytes-handle receive path must produce identical results.
+    bresults = run_sessions(sessions, "recv-bytes")
+    bbase = summary(bresults[0])
+    bbad = 0
+    for idx, r in enumerate(bresults):
+        if summary(r) != base:
+            bbad += 1
+            if bbad <= 3:
+                print("  recv-bytes mismatch %s #%d: %r != %r" % (name, idx, summary(r), base))
+    if bbase != base:
+        bbad += 1
+    check(bbad == 0, "%s: %d/%d recv-bytes sessions differ" % (name, bbad, len(sessions)))
     return len(sessions) - 1
 
 

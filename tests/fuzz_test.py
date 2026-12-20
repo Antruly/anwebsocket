@@ -147,6 +147,17 @@ def main():
                     for _ in range(600)]
     results = run_sessions(raw_sessions)
     validate_results(results, "random")
+    bresults = run_sessions(raw_sessions, "recv-bytes")
+    validate_results(bresults, "random-bytes")
+    bdiff = 0
+    for r, br in zip(results, bresults):
+        key_r = ([(e["kind"], e["opcode"], e["code"], e["flags"], e["payload"], e["reason"])
+                  for e in r["evs"]], r["state"], r["out"])
+        key_b = ([(e["kind"], e["opcode"], e["code"], e["flags"], e["payload"], e["reason"])
+                  for e in br["evs"]], br["state"], br["out"])
+        if key_r != key_b:
+            bdiff += 1
+    check(bdiff == 0, "random: %d recv-bytes differences" % bdiff)
 
     # mutated valid frames
     mut_sessions = []

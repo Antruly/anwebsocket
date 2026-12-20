@@ -18,19 +18,23 @@
     (only utf8_state state_new feed_bytes state_finish validate_range valid))
   (import "../src/mask.anl"
     (only key_from_bytes key_from_header mask_copy mask_copy_vec4 mask_copy_simd32
-          mask_copy_phase))
+          mask_copy_phase pat_handle_new mask_pattern_set mask_inplace
+          mask_inplace_pat mask_copy_pat))
   (import "../src/frame.anl"
-    (only parse_frame peek_frame_header encode_frame parse_close_payload
-          encode_close_payload close_code_sendable close_code_valid
-          fp_need_more fp_ok fp_error))
+    (only parse_frame parse_frame_bytes peek_frame_header encode_frame
+          append_frame_range write_frame_range_at
+          parse_close_payload encode_close_payload close_code_sendable
+          close_code_valid fp_need_more fp_ok fp_error))
   (import "../src/deflate.anl"
     (only zlib_deflate_new zlib_deflate_free zlib_inflate_new zlib_inflate_free
-          compress_message decompress_message compress_once decompress_once))
+          compress_message decompress_message compress_once decompress_once
+          deflate_into inflate_into))
   (import "../src/handshake.anl"
     (only handshake_server handshake_server_opts handshake_client_request
           handshake_client_parse_opts))
   (import "../src/conn.anl"
-    (only ws_conn_new ws_conn_apply_handshake ws_conn_state ws_recv
+    (only ws_conn_new ws_conn_apply_handshake ws_conn_state ws_recv ws_recv_bytes
+          ws_conn_append_frame
           ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
           ws_send_pong ws_send_close ws_send_text_frag ws_flush ws_conn_free
           ws_queue_pong))
@@ -551,6 +555,147 @@
     (call ws_conn_free srv)
     (return (const unit)))
 
+  (fn test_inplace
+    (params)
+    (ret unit)
+    (effects alloc abort)
+    (let mk (call key_from_bytes (const u32 55) (const u32 250) (const u32 33) (const u32 61)))
+    (let ph (call pat_handle_new))
+    (let pat (call mask_pattern_set ph mk (const u32 0)))
+    ;; In-place mask/unmask with a prepared pattern and with the key helper.
+    (let bh (bytes.new (const u64 64)))
+    (let oka (bytes.append_str bh "Hello"))
+    (let okb (call mask_inplace_pat bh (const u64 0) (const u64 5) pat))
+    (call assert_eq_string (bytes.slice_to_string bh (const u64 0) (const u64 5))
+      (call hx "7f9f4d5158"))
+    (let okc (call mask_inplace bh (const u64 0) (const u64 5) mk (const u32 0) ph))
+    (call assert_eq_string (bytes.slice_to_string bh (const u64 0) (const u64 5)) "Hello")
+    (let okd (call mask_inplace bh (const u64 0) (const u64 5) (const u32 0) (const u32 0) ph))
+    (call assert_eq_string (bytes.slice_to_string bh (const u64 0) (const u64 5)) "Hello")
+    ;; Phase-aware in-place unmask.
+    (let bh2 (bytes.new (const u64 64)))
+    (let oke (bytes.append_str bh2 (call hx "7f9f4d5158")))
+    (let okf (call mask_inplace bh2 (const u64 0) (const u64 2) mk (const u32 0) ph))
+    (let okg (call mask_inplace bh2 (const u64 2) (const u64 3) mk (const u32 2) ph))
+    (call assert_eq_string (bytes.slice_to_string bh2 (const u64 0) (const u64 2)) "He")
+    (call assert_eq_string (bytes.slice_to_string bh2 (const u64 2) (const u64 3)) "llo")
+    ;; Copy helpers agree with the legacy phase-aware implementation.
+    (let masked (call hx "7f9f4d5158"))
+    (call assert_eq_string (call mask_copy_pat masked (const u64 0) (const u64 5) mk (const u32 0) ph)
+      "Hello")
+    (call assert_eq_string (call mask_copy_pat masked (const u64 2) (const u64 3) mk (const u32 2) ph)
+      (call mask_copy_phase masked (const u64 2) (const u64 3) mk (const u32 2)))
+    ;; parse_frame_bytes returns spans relative to the bytes handle.
+    (let rfc (call hx "818537fa213d7f9f4d5158"))
+    (let fh (bytes.new (const u64 32)))
+    (let okh (bytes.append_str fh rfc))
+    (let fr (call parse_frame_bytes fh (const u64 0) (bytes.len fh) (const u32 0)
+              (const bool false) (const bool false) (const u64 0)))
+    (call assert_eq_u32 (get fr status) (call fp_ok))
+    (let fmk (get fr mask_key))
+    (let foff (get fr payload_off))
+    (let flen (get fr payload_len))
+    (drop fr)
+    (let oki (call mask_inplace fh foff flen fmk (const u32 0) ph))
+    (call assert_eq_string (bytes.slice_to_string fh foff flen) "Hello")
+    ;; Fixed-buffer frame writer (plain and masked) matches encode_frame.
+    (let src (bytes.new (const u64 16)))
+    (let okj (bytes.append_str src "hello"))
+    (let filler (str.repeat "." (const u64 48)))
+    (let out1 (bytes.new (const u64 64)))
+    (let okk (bytes.append_str out1 filler))
+    (let wr1 (call write_frame_range_at out1 (const u64 0) (call op_text) (const bool true)
+               (const bool false) src (const u64 0) (const u64 5) (const bool false)
+               (const u32 0) ph))
+    (call assert_eq_u64 wr1 (const u64 7))
+    (call assert_eq_string (bytes.slice_to_string out1 (const u64 0) wr1)
+      (call encode_frame (call op_text) (const bool true) (const bool false) "hello"
+        (const bool false) (const u32 0)))
+    (let out2 (bytes.new (const u64 64)))
+    (let okl (bytes.append_str out2 filler))
+    (let wr2 (call write_frame_range_at out2 (const u64 0) (call op_text) (const bool true)
+               (const bool false) src (const u64 0) (const u64 5) (const bool true)
+               mk ph))
+    (call assert_eq_u64 wr2 (const u64 11))
+    (call assert_eq_string (bytes.slice_to_string out2 (const u64 0) wr2)
+      (call encode_frame (call op_text) (const bool true) (const bool false) "hello"
+        (const bool true) mk))
+    (let wr0 (call write_frame_range_at out2 (const u64 60) (call op_text) (const bool true)
+               (const bool false) src (const u64 0) (const u64 5) (const bool false)
+               (const u32 0) ph))
+    (call assert_eq_u64 wr0 (const u64 0))
+    ;; Append helper produces the same bytes and grows the handle.
+    (let out3 (bytes.new (const u64 64)))
+    (let wr3 (call append_frame_range out3 (call op_text) (const bool true) (const bool false)
+               src (const u64 0) (const u64 5) (const bool false) (const u32 0) ph))
+    (call assert_eq_u64 wr3 (const u64 7))
+    (call assert_eq_u64 (bytes.len out3) (const u64 7))
+    (call assert_eq_string (bytes.slice_to_string out3 (const u64 0) (const u64 7))
+      (call encode_frame (call op_text) (const bool true) (const bool false) "hello"
+        (const bool false) (const u32 0)))
+    ;; ws_recv_bytes unmasks in place and emits the same events.
+    (let conn (call ws_conn_new (const u32 0) (call options_default)))
+    (let cb (bytes.new (const u64 32)))
+    (let okm (bytes.append_str cb rfc))
+    (let got (call ws_recv_bytes conn cb (const u64 0) (bytes.len cb)))
+    (call assert_eq_u64 got (const u64 11))
+    (call assert_eq_string (bytes.slice_to_string cb (const u64 6) (const u64 5)) "Hello")
+    (let e0 (call ws_next_event conn))
+    (call assert_eq_u32 (get e0 kind) (call ev_message_start))
+    (drop e0)
+    (let e1 (call ws_next_event conn))
+    (call assert_eq_u32 (get e1 kind) (call ev_fragment))
+    (drop e1)
+    (let e2 (call ws_next_event conn))
+    (call assert_eq_u32 (get e2 kind) (call ev_message_complete))
+    (call assert_eq_string (get e2 payload) "Hello")
+    (drop e2)
+    (call ws_conn_free conn)
+    ;; Client connection frames can be appended into a caller bytes handle
+    ;; with the payload masked in place there.
+    (let cc (call ws_conn_new (const u32 1) (call options_default)))
+    (let oc (bytes.new (const u64 64)))
+    (let wf (call ws_conn_append_frame cc oc (call op_text) (const bool true)
+              (const bool false) "hi"))
+    (let pfr (call parse_frame_bytes oc (const u64 0) wf (const u32 0)
+               (const bool false) (const bool false) (const u64 0)))
+    (call assert_eq_u32 (get pfr status) (call fp_ok))
+    (let pmk (get pfr mask_key))
+    (let ppo (get pfr payload_off))
+    (let ppl (get pfr payload_len))
+    (drop pfr)
+    (let oku (call mask_inplace oc ppo ppl pmk (const u32 0) ph))
+    (call assert_eq_string (bytes.slice_to_string oc ppo ppl) "hi")
+    (call ws_conn_free cc)
+    ;; Reusable-buffer deflate/inflate spans.
+    (let dc (call zlib_deflate_new (const u32 15) (const i32 -1)))
+    (let ic (call zlib_inflate_new (const u32 15)))
+    (let din (bytes.new (const u64 64)))
+    (let oka1 (bytes.append_str din "deflate buffer test"))
+    (let cout (bytes.new (const u64 128)))
+    (let clen (call deflate_into dc din cout))
+    (let dout (bytes.new (const u64 128)))
+    (let dlen (call inflate_into ic cout dout (const u64 1024)))
+    (call assert_eq_u64 dlen (const u64 19))
+    (call assert_eq_string (bytes.slice_to_string dout (const u64 0) dlen)
+      "deflate buffer test")
+    (call zlib_deflate_free dc)
+    (call zlib_inflate_free ic)
+    (bytes.free din)
+    (bytes.free cout)
+    (bytes.free dout)
+    (bytes.free oc)
+    (bytes.free cb)
+    (bytes.free out3)
+    (bytes.free out2)
+    (bytes.free out1)
+    (bytes.free src)
+    (bytes.free fh)
+    (bytes.free bh2)
+    (bytes.free bh)
+    (bytes.free ph)
+    (return (const unit)))
+
   (fn main
     (params)
     (ret u32)
@@ -565,6 +710,7 @@
     (println "test_conn_deflate") (call test_conn_deflate)
     (println "test_handshake_apply") (call test_handshake_apply)
     (println "test_limits") (call test_limits)
+    (println "test_inplace") (call test_inplace)
     (println "logic_test: ok")
     (return (const u32 0)))
 )

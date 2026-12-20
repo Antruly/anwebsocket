@@ -126,7 +126,7 @@ def parse_events(lines, start=None):
     raise AssertionError("missing END in CLI output: %r" % (lines,))
 
 
-def run_sessions(sessions):
+def run_sessions(sessions, recv_cmd="recv"):
     """Run many independent recv-only server sessions in one CLI process.
 
     sessions: list of (opts_string, [chunk_bytes, ...]).
@@ -136,7 +136,7 @@ def run_sessions(sessions):
     for opts, chunks in sessions:
         cmds.append("open 0 0 " + opts)
         for c in chunks:
-            cmds.append("recv 0 " + hx(c))
+            cmds.append("%s 0 %s" % (recv_cmd, hx(c)))
         cmds.append("events 0")
         cmds.append("state 0")
         cmds.append("flush 0")

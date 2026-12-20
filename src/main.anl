@@ -14,7 +14,7 @@
   (import "frame.anl"
     (only parse_frame encode_frame parse_close_payload encode_close_payload))
   (import "conn.anl"
-    (only ws_conn_new ws_conn_apply_handshake ws_conn_state ws_recv
+    (only ws_conn_new ws_conn_apply_handshake ws_conn_state ws_recv ws_recv_bytes
           ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
           ws_send_pong ws_send_close ws_send_text_frag ws_send_binary_frag
           ws_flush ws_conn_free))
@@ -331,6 +331,22 @@
       (do (println "RECV 0")))
     (return (const unit)))
 
+  (fn cmd_recv_bytes
+    (params (regs i64) (line string))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let data (call unhex_or (call cmd_token line (const u64 2))))
+    (let h (call reg_get regs slot))
+    (if (ne h (const i64 0)) (do
+      (let bh (bytes.new (add (str.len data) (const u64 8))))
+      (let oka (bytes.append_str bh data))
+      (let got (call ws_recv_bytes h bh (const u64 0) (str.len data)))
+      (bytes.free bh)
+      (print "RECV ") (println got))
+      (do (println "RECV 0")))
+    (return (const unit)))
+
   (fn cmd_events
     (params (regs i64) (line string))
     (ret unit)
@@ -409,6 +425,7 @@
     (if (str.eq cmd "open") (do (call cmd_open regs line)) (do))
     (if (str.eq cmd "free") (do (call cmd_free regs line)) (do))
     (if (str.eq cmd "recv") (do (call cmd_recv regs line)) (do))
+    (if (str.eq cmd "recv-bytes") (do (call cmd_recv_bytes regs line)) (do))
     (if (str.eq cmd "events") (do (call cmd_events regs line)) (do))
     (if (str.eq cmd "state") (do (call cmd_state regs line)) (do))
     (if (str.eq cmd "flush") (do (call cmd_flush regs line)) (do))
