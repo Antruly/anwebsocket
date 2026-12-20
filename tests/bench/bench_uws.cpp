@@ -121,23 +121,35 @@ static std::vector<uint8_t> pattern(size_t n, int ascii) {
 }
 
 int main() {
+    const char *bench_index = getenv("BENCH_INDEX");
+    int only = bench_index ? atoi(bench_index) : -1;
     /* 0, 1: in-place unmask 1 KiB / 64 KiB.  unmask8 writes 8-byte chunks
        one past the end, so keep extra padding. */
     for (int which = 0; which < 2; ++which) {
+        if (only >= 0 && only != which) continue;
         size_t n = which == 0 ? 1024 : 65536;
-        std::vector<uint8_t> buf(n + 64);
+        /* Rotate over a small ring of buffers so the optimizer cannot promote
+           the in-place unmasked bytes into registers across outer iterations
+           (which would measure register shuffling rather than L1 load/store
+           bandwidth).  The ring contents do not need restoring: the workload
+           evaluates XOR in place and only folds one byte into the sink. */
+        const unsigned slots = which == 0 ? 32u : 4u;
+        std::vector<std::vector<uint8_t>> ring(
+            slots, std::vector<uint8_t>(n + 64));
         auto src = pattern(n, 0);
-        memcpy(buf.data(), src.data(), n);
+        for (unsigned c = 0; c < slots; ++c)
+            memcpy(ring[c].data(), src.data(), n);
         uint64_t mask = 0x3d21fa37ULL | (0x3d21fa37ULL << 32);
         uint64_t outer = which == 0 ? 40000 : 600;
         uint64_t total = 0;
         /* warmup */
         for (uint64_t i = 0; i < outer / 10 + 1; ++i)
-            MaskAccess::unmask8((char *)buf.data(), mask, (unsigned)n);
+            MaskAccess::unmask8((char *)ring[i & (slots - 1)].data(), mask, (unsigned)n);
         uint64_t t0 = now_ns();
         for (uint64_t i = 0; i < outer; ++i) {
-            MaskAccess::unmask8((char *)buf.data(), mask, (unsigned)n);
-            total += buf[n - 1];
+            unsigned slot = (unsigned)(i & (slots - 1));
+            MaskAccess::unmask8((char *)ring[slot].data(), mask, (unsigned)n);
+            total += ring[slot][n - 1];
         }
         uint64_t t1 = now_ns();
         g_sink = total;
@@ -145,7 +157,7 @@ int main() {
     }
 
     /* 2: mixed small frames parse.  64 frames per outer iteration. */
-    {
+    if (only < 0 || only == 2) {
         std::vector<uint8_t> frames;
         std::vector<uint8_t> f;
         std::vector<uint8_t> hello = {'h', 'e', 'l', 'l', 'o'};
@@ -190,6 +202,7 @@ int main() {
     /* 3, 4: UTF-8 validation of ASCII text.  A ring of distinct blocks plus a
        compiler barrier prevents the pure validator from being hoisted. */
     for (int which = 0; which < 2; ++which) {
+        if (only >= 0 && only != 3 + which) continue;
         size_t n = which == 0 ? 1024 : 65536;
         const int copies = 64;
         std::vector<std::vector<uint8_t>> ring(copies, pattern(n, 1));
@@ -211,6 +224,7 @@ int main() {
     /* 5, 6: echo roundtrip: parse masked text frame, then format an unmasked
        text response from the received payload. */
     for (int which = 0; which < 2; ++which) {
+        if (only >= 0 && only != 5 + which) continue;
         size_t n = which == 0 ? 1024 : 65536;
         auto payload = pattern(n, 1);
         std::vector<uint8_t> frame;
@@ -258,7 +272,7 @@ int main() {
 
     /* 7: fragmented 64 KiB message (64 x 1 KiB frames) reassembled by the
        Impl callback into a contiguous buffer. */
-    {
+    if (only < 0 || only == 7) {
         size_t chunk = 1024, count = 64;
         auto payload = pattern(chunk * count, 1);
         std::vector<uint8_t> frames;
@@ -307,7 +321,7 @@ int main() {
 
     /* 8: raw deflate/inflate of a 4 KiB message with persistent contexts,
        using zlib directly (the same library the AnLang FFI bridge calls). */
-    {
+    if (only < 0 || only == 8) {
         auto payload = pattern(4096, 1);
         z_stream def{}, inf{};
         deflateInit2(&def, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY);
