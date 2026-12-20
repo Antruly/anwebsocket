@@ -1,0 +1,5 @@
+name = "anwebsocket"
+entry = "src/main.anl"
+
+[build]
+out = "build/anwebsocket"

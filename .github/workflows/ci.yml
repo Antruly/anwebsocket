@@ -1,0 +1,109 @@
+name: CI
+
+# Lanes:
+#   - docs: required repository files and relative Markdown links.
+#   - build-test: build the AnLang compiler from Antruly/AnLangCode, then
+#     check, build and run logic, vector, Autobahn-port, compression, split and
+#     fuzz suites. uWebSockets is optional and only built if clone succeeds.
+#   - bench: optional benchmark smoke (uWebSockets checkout needed for bench_uws).
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main, "release/*"]
+  schedule:
+    - cron: "43 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'schedule' && 'nightly' || 'feedback' }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  docs:
+    name: Documentation and repository files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+      - name: Verify required repository files and links
+        run: |
+          python3 - <<'PY'
+          import re, sys
+          from pathlib import Path
+          root = Path(".")
+          for name in ["LICENSE", "README.md", "README.zh-CN.md", "CONTRIBUTING.md",
+                       "SECURITY.md", "CODE_OF_CONDUCT.md", "GOVERNANCE.md",
+                       "DISCLAIMER.md", "AGENTS.md", "THIRD_PARTY_NOTICES.md",
+                       "CHANGELOG.md", "docs/COMPLIANCE.md", "docs/BENCHMARKS.md",
+                       "anlang.toml", "Makefile"]:
+              assert (root / name).is_file() and (root / name).stat().st_size > 0, f"missing {name}"
+          for md in list(root.glob("*.md")) + list((root / "docs").glob("*.md")):
+              text = md.read_text()
+              for target in re.findall(r"\]\(([^)#\s]+)(?:#[^)]*)?\)", text):
+                  if target.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  path = (md.parent / target).resolve()
+                  if not path.exists():
+                      print(f"broken link in {md}: {target}")
+                      sys.exit(1)
+          print("docs and repository files ok")
+          PY
+
+  build-test:
+    name: Build and functional tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CC: clang
+    steps:
+      - name: Check out anwebsocket
+        uses: actions/checkout@v4
+        with:
+          path: anwebsocket-src
+      - name: Check out the AnLang compiler with its standard library
+        uses: actions/checkout@v4
+        with:
+          repository: Antruly/AnLangCode
+          path: compiler
+          submodules: recursive
+      - name: Install build and test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y \
+            clang build-essential binutils python3 zlib1g-dev libssl-dev
+      - name: Build anlangc
+        run: make -C compiler -j2 CC=clang
+      - name: Check and build anwebsocket
+        run: |
+          make -C anwebsocket-src -j2 CC=clang \
+            ANLANGC="$GITHUB_WORKSPACE/compiler/build/anlangc" \
+            ANLANG_STD="$GITHUB_WORKSPACE/compiler/anlang/lib/std" \
+            RUNTIME_LIB="$GITHUB_WORKSPACE/compiler/build/libanlangrt.a" \
+            check build
+      - name: Logic, vectors, Autobahn port, compression, split and fuzz
+        run: |
+          cd anwebsocket-src
+          ./build/logic_test
+          python3 tests/vectors_test.py
+          python3 tests/autobahn_test.py
+          python3 tests/compression_test.py
+          python3 tests/split_test.py
+          python3 tests/fuzz_test.py
+      - name: Optional uWebSockets benchmark build
+        run: |
+          if git clone --depth 1 https://github.com/uNetworking/uWebSockets.git uws 2>/dev/null; then
+            cd anwebsocket-src
+            make CC=clang \
+              ANLANGC="$GITHUB_WORKSPACE/compiler/build/anlangc" \
+              ANLANG_STD="$GITHUB_WORKSPACE/compiler/anlang/lib/std" \
+              RUNTIME_LIB="$GITHUB_WORKSPACE/compiler/build/libanlangrt.a" \
+              UWS_DIR="$GITHUB_WORKSPACE/uws" build-bench
+          else
+            echo "uWebSockets checkout unavailable; skipping bench_uws build"
+          fi
