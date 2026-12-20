@@ -1,6 +1,8 @@
 (anl 1
   (module anwebsocket.utf8val)
 
+  (import "bit.anl" (only ctz_u32))
+
   (type struct utf8_state
     (field need u32)
     (field lo u32)
@@ -87,27 +89,62 @@
     (return (make utf8_lead (field ok (const bool false)) (field need (const u32 0))
                             (field lo (const u32 128)) (field hi (const u32 191)))))
 
-  ;; Skip a run of ASCII bytes starting at i, using 32-byte SIMD blocks when
-  ;; possible.  Returns the index of the first byte >= 0x80 or end.
+  ;; Skip a run of ASCII bytes starting at i, using 32-byte SIMD blocks
+  ;; (four blocks per iteration when possible).  `end` must not exceed
+  ;; `str.len(data)`, so the unchecked loads stay in bounds.  Returns the index
+  ;; of the first byte >= 0x80 or end.
   (fn ascii_run
     (params (data string) (i u64) (end u64))
     (ret u64)
     (effects)
     (let j i)
     (let done (const bool false))
-    (let k (const u64 0))
-    (let hm (const u32 0))
-    (while (and (not done) (le (add j (const u64 32)) end)) (do
-      (let v (simd.load_str32 data j))
-      (set hm (simd.movemask (simd.gt v (simd.splat_u8_32 (const u32 127)))))
-      (if (eq hm (const u32 0))
-        (do (set j (add j (const u64 32))))
+    (while (and (not done) (le (add j (const u64 128)) end)) (do
+      (let v0 (simd.load_str32_unchecked data j))
+      (let v1 (simd.load_str32_unchecked data (add j (const u64 32))))
+      (let v2 (simd.load_str32_unchecked data (add j (const u64 64))))
+      (let v3 (simd.load_str32_unchecked data (add j (const u64 96))))
+      (let o0 (simd.or v0 v1))
+      (let o1 (simd.or v2 v3))
+      (let o2 (simd.or o0 o1))
+      (let m (simd.movemask o2))
+      (if (eq m (const u32 0))
+        (do (set j (add j (const u64 128))))
         (do
-          (set k (const u64 0))
-          (while (and (lt k (const u64 32)) (lt (cast wrap u32 (str.byte_at data (add j k))) (const u32 128)))
-            (do (set k (add k (const u64 1)))))
-          (set j (add j k))
-          (set done (const bool true))))))
+          (let ma (simd.movemask v0))
+          (if (ne ma (const u32 0))
+            (do
+              (set j (add j (cast wrap u64 (call ctz_u32 ma))))
+              (set done (const bool true)))
+            (do
+              (let mb (simd.movemask v1))
+              (if (ne mb (const u32 0))
+                (do
+                  (set j (add j (add (const u64 32) (cast wrap u64 (call ctz_u32 mb)))))
+                  (set done (const bool true)))
+                (do
+                  (let mc (simd.movemask v2))
+                  (if (ne mc (const u32 0))
+                    (do
+                      (set j (add j (add (const u64 64) (cast wrap u64 (call ctz_u32 mc)))))
+                      (set done (const bool true)))
+                    (do
+                      (let md (simd.movemask v3))
+                      (set j (add j (add (const u64 96) (cast wrap u64 (call ctz_u32 md)))))
+                      (set done (const bool true))))))))))))
+    (while (and (not done) (le (add j (const u64 32)) end)) (do
+      (let v4 (simd.load_str32_unchecked data j))
+      (let m4 (simd.movemask v4))
+      (if (ne m4 (const u32 0)) (do
+        (set j (add j (cast wrap u64 (call ctz_u32 m4))))
+        (set done (const bool true)))
+        (do (set j (add j (const u64 32)))))))
+    (if (not done) (do
+      (let k (const u64 0))
+      (while (and (lt k (sub end j)) (lt (cast wrap u32 (str.byte_at data (add j k))) (const u32 128)))
+        (do (set k (add k (const u64 1)))))
+      (set j (add j k)))
+      (do))
     (return j))
 
   ;; Validate data[off .. off+len) starting from an existing state.
