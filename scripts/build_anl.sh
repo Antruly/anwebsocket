@@ -35,7 +35,7 @@ case "$CPU" in
   native) cflags+=("-march=native") ;;
   *) cflags+=("-march=$CPU") ;;
 esac
-if [ "$MODE" = "debug" ]; then cflags=("-O0" "-g"); else cflags=("-O3"); fi
+if [ "$MODE" = "debug" ]; then cflags+=("-O0" "-g"); else cflags+=("-O3"); fi
 rt=()
 if [ -n "$RUNTIME_LIB" ] && [ -f "$RUNTIME_LIB" ]; then rt=("$RUNTIME_LIB"); fi
 $CC "${cflags[@]}" -x ir "$tmp_ll" -x none "$bridge_obj" "${rt[@]}" \
