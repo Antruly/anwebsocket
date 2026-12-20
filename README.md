@@ -19,7 +19,9 @@ provide a server; callers feed received bytes and transmit produced bytes.
   state handling.
 - RFC 7692 permessage-deflate negotiation and raw DEFLATE streams with
   context-takeover/no-context-takeover semantics and bounded inflation.
-- Handle-based, closure-free AnLang API with a pinned zero-copy event queue.
+- Handle-based, closure-free AnLang API with a pinned zero-copy event queue,
+  in-place `bytes` handle span APIs (`mask_inplace_pat`, `ws_recv_bytes`,
+  `write_frame_range_at`, `parse_frame_bytes`) and reusable deflate buffers.
 - SHA-1 via OpenSSL EVP and Base64 via `std.codec`; DEFLATE via zlib through a
   small bridge (`ffi/`). No hash or compression algorithm is hand-written.
 
@@ -30,7 +32,7 @@ src/
   model.anl      constants, options, result/event/frame types
   crypto.anl     accept-key derivation (OpenSSL SHA-1 + std.codec Base64)
   utf8val.anl    streaming UTF-8 validator (SIMD ASCII + range DFA)
-  mask.anl       masking/unmasking (u32-vector path, SIMD comparison path)
+  mask.anl       masking/unmasking (in-place bytes XOR + legacy copy paths)
   frame.anl      frame header/payload parse, encode, close payloads
   deflate.anl    RFC 7692 raw DEFLATE/INFLATE wrappers
   handshake.anl  server/client Upgrade handshake and extension negotiation
@@ -117,9 +119,10 @@ ready-to-send `response` string.
 
 ```lisp
 (import "conn.anl"
-  (only ws_conn_new ws_conn_apply_handshake ws_recv ws_next_event ws_has_event
-        ws_send_text ws_send_binary ws_send_ping ws_send_pong ws_send_close
-        ws_send_text_frag ws_flush ws_conn_free))
+  (only ws_conn_new ws_conn_apply_handshake ws_recv ws_recv_bytes
+        ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
+        ws_send_pong ws_send_close ws_send_text_frag ws_conn_append_frame
+        ws_flush ws_conn_free))
 (import "model.anl" (only ws_options options_default))
 
 (let opts (make ws_options
@@ -140,6 +143,8 @@ ready-to-send `response` string.
 
 ;; Feed any chunking of bytes; incomplete frames are buffered internally.
 (let consumed (call ws_recv h bytes off len))
+;; Or feed a caller-owned mutable bytes handle, unmasking payloads in place:
+;; (let got (call ws_recv_bytes h buf_handle off len))
 (while (call ws_has_event h) (do
   (let ev (call ws_next_event h))
   ;; (get ev kind) (get ev opcode) (get ev code) (get ev flags)
@@ -194,15 +199,20 @@ These modules are usable directly:
 
 - `frame.anl`: `parse_frame(data, off, end, role, allow_rsv1, allow_non_minimal,
   max_frame) -> ws_frame` (`status`: 0 need more, 1 ok, 2 error),
-  `peek_frame_header(...)`, `encode_frame(op, fin, rsv1, payload, masked, key)`,
-  `parse_close_payload`, `encode_close_payload`, `close_code_valid`,
-  `close_code_sendable`.
+  `parse_frame_bytes(buf_h, off, end, ...)`, `peek_frame_header(...)`,
+  `encode_frame(op, fin, rsv1, payload, masked, key)`,
+  `append_frame_string`/`append_frame_range`, `write_frame_range_at` (fixed
+  pre-sized staging buffer), `parse_close_payload`, `encode_close_payload`,
+  `close_code_valid`, `close_code_sendable`.
 - `utf8val.anl`: `state_new`, `feed_bytes(data, off, len, state)`,
   `state_finish`, `valid`, `validate_range`.
-- `mask.anl`: `key_from_header`, `key_from_bytes`, `mask_copy`,
-  `mask_copy_phase`, `mask_copy_vec4`, `mask_copy_simd32`.
+- `mask.anl`: `key_from_header`, `key_from_bytes`, `pat_handle_new`,
+  `mask_pattern_set`, `mask_inplace_pat`, `mask_inplace`, `mask_copy_pat`,
+  `mask_copy`, `mask_copy_phase`, `mask_copy_vec4`, `mask_copy_simd32`.
 - `deflate.anl`: `zlib_deflate_new/free`, `zlib_inflate_new/free`,
-  `compress_message`, `decompress_message`, `compress_once`, `decompress_once`.
+  `compress_message`, `decompress_message`, `compress_once`, `decompress_once`,
+  `compress_message_buf`, `decompress_message_buf`, `deflate_into`,
+  `inflate_into`.
 
 ## Test CLI
 
@@ -219,6 +229,7 @@ open <slot 0|1> <role 0|1> [max_frame=..] [max_message=..] [nonminimal=1]
      [auto_pong=0] [auto_close=0] [deflate=1] [cnc=1] [snc=1] [cwb=9] [swb=9]
      [frag=1300] [seed=1] [utf8=0]
 recv <slot> <hex>
+recv-bytes <slot> <hex>   # feed a caller-owned bytes handle (in-place unmask)
 events <slot>             # EV k op code flags payload reason ... END
 state <slot>              # STATE n
 flush <slot>              # OUT <hex>
@@ -241,8 +252,8 @@ Latest local run (`make build` and the Python suites):
 | `tests/vectors_test.py` | 161 passed, 0 failed |
 | `tests/autobahn_test.py` | 160 passed, 0 failed (115 named Autobahn 1.x–10.x cases ported) |
 | `tests/compression_test.py` | 12 passed, 0 failed (RFC 7692) |
-| `tests/split_test.py` | 10 passed, 0 failed (5187 split sessions) |
-| `tests/fuzz_test.py` | 7 checks passed, 0 failed (2330 random/mutated/valid streams) |
+| `tests/split_test.py` | 20 passed, 0 failed (5187 split sessions plus recv-bytes sweep) |
+| `tests/fuzz_test.py` | 9 checks passed, 0 failed (2930 random/mutated/valid streams) |
 
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for RFC clause mapping, Autobahn
 coverage details, negotiation semantics and known limitations (including the
@@ -250,29 +261,34 @@ upstream Autobahn runner not being executed here).
 
 ## Benchmarks (summary)
 
-Measured with `REPEATS=3 ROUNDS=15 ./tests/bench/run_bench.sh` on an Intel Core
-Ultra 5 125H, `taskset -c 0`, median / min ns per operation. Full methodology,
-fairness notes and bottleneck analysis are in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Measured with `REPEATS=3 ROUNDS=15 BENCH_CPU=2 ./tests/bench/run_bench.sh`
+on an Intel Core Ultra 5 125H, `taskset -c 2`, median / min ns per operation
+(core 2 was the least-loaded P-core during the run; the driver defaults to core
+0). Full methodology, fairness notes, RSS columns and bottleneck analysis are
+in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 | Workload | uWS median/min | anwebsocket native median/min | native throughput | native / uWS |
 | --- | ---: | ---: | ---: | ---: |
-| mask_unmask_1k | 10.460 / 6.343 ns | 970.560 / 853.266 ns | 1055.1 MB/s | 0.01x |
-| mask_unmask_64k | 1453.048 / 1293.392 ns | 59660.300 / 52918.558 ns | 1098.5 MB/s | 0.02x |
-| frame_parse_small | 8.270 / 7.260 ns/frame | 6.844 / 5.948 ns/frame | 6.84 ns/frame | 1.21x |
-| text_utf8_1k | 51.046 / 45.379 ns | 74.194 / 64.588 ns | 13801.6 MB/s | 0.69x |
-| text_utf8_64k | 2679.765 / 2072.738 ns | 3663.872 / 3177.932 ns | 17887.1 MB/s | 0.73x |
-| echo_roundtrip_1k | 73.209 / 64.227 ns | 1750.701 / 1528.221 ns | 584.9 MB/s | 0.04x |
-| echo_roundtrip_64k | 6490.154 / 5681.619 ns | 101114.962 / 87337.163 ns | 648.1 MB/s | 0.06x |
-| fragment_reassembly_64k | 6803.021 / 5886.717 ns | 81465.369 / 71913.594 ns | 804.5 MB/s | 0.08x |
-| permessage_deflate_4k | 16364.955 / 14353.427 ns | 18613.640 / 16499.827 ns | 220.1 MB/s | 0.88x |
+| mask_unmask_1k | 14.283 / 11.296 ns | 18.154 / 15.405 ns | 56406.3 MB/s | 0.79x |
+| mask_unmask_64k | 1407.580 / 1204.220 ns | 1356.504 / 1165.448 ns | 48312.4 MB/s | 1.04x |
+| frame_parse_small | 7.788 / 6.637 ns/frame | 3.512 / 2.998 ns/frame | 3.51 ns/frame | 2.22x |
+| text_utf8_1k | 49.092 / 41.859 ns | 16.077 / 13.770 ns | 63694.8 MB/s | 3.05x |
+| text_utf8_64k | 2152.682 / 1899.105 ns | 693.303 / 608.007 ns | 94527.3 MB/s | 3.10x |
+| echo_roundtrip_1k | 73.398 / 61.282 ns | 58.045 / 49.380 ns | 17641.4 MB/s | 1.26x |
+| echo_roundtrip_64k | 6108.915 / 5202.273 ns | 4231.587 / 3595.062 ns | 15487.3 MB/s | 1.44x |
+| fragment_reassembly_64k | 6478.663 / 5404.900 ns | 2507.262 / 2105.775 ns | 26138.5 MB/s | 2.58x |
+| permessage_deflate_4k | 15307.920 / 13071.220 ns | 15281.105 / 13054.962 ns | 268.0 MB/s | 1.00x |
 
-Stage 1/2 performance targets are **not met** in this round. Masking, echo and
-fragmentation are limited by AnLang's immutable strings and the lack of a
-mutable byte-store primitive (callgrind: ~9.2 instructions per masked byte in
-`mask_copy`, 80% of program instructions); UTF-8 validation is 0.69–0.73× and
-raw deflate is 0.88× of the uWS/zlib baselines. The gap and useful compiler
-primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Stage 1 is **8/9 workloads >= 1.0x** (target 1.2x+ met on parse, both UTF-8
+sizes, echo 1 KiB/64 KiB and fragment reassembly; deflate is at parity and
+mask 64 KiB is 1.04x). It is **not fully met** because masking 1 KiB remains
+0.79x: the `bytes.xor_pattern` primitive emits a single-accumulator 32-byte
+XOR loop with per-call handle/range validation, while uWebSockets' constant
+length template is unrolled with four independent ymm accumulators and no
+bounds checks. Stage 2 (30% beyond the top HttpArena frameworks) was **not
+measured/achieved**; no leaderboard frameworks were run. Peak RSS is lower for
+anwebsocket on every workload (see `docs/BENCHMARKS.md`). Remaining gaps and
+missing primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Contributing and licence
 

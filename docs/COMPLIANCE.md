@@ -227,13 +227,16 @@ Additional vectors in `tests/vectors_test.py` (161 checks):
 `tests/split_test.py` feeds representative streams through every single cut
 point, byte-wise chunks, all three-chunk splits for short streams and random
 multi-chunk splits (5187 split sessions) and requires identical events, state
-and auto-reply bytes. `tests/fuzz_test.py` runs 600 random byte streams, 1200
-mutated valid frames, 300 mutated streams under option variations, 150 valid
-random frame sequences and 80 random fragmented messages, checking state,
-UTF-8 validity of text events, event ordering and well-formed server frames.
-`tests/logic_test.anl` exercises the AnLang API directly (UTF-8 state machine,
-masking variants, framing, handshake, connection state, errors, split feeding,
-deflate context takeover, `ws_conn_apply_handshake`, limits).
+and auto-reply bytes; the same sessions are replayed through `recv-bytes`
+(caller-owned mutable `bytes` handle, in-place unmask) and cached replies.
+`tests/fuzz_test.py` runs 600 random byte streams (plus a matching `recv-bytes`
+pass), 1200 mutated valid frames, 300 mutated streams under option
+variations, 150 valid random frame sequences and 80 random fragmented messages,
+checking state, UTF-8 validity of text events, event ordering and well-formed
+server frames. `tests/logic_test.anl` exercises the AnLang API directly (UTF-8
+state machine, masking variants including in-place `bytes` APIs, framing,
+handshake, connection state, errors, split feeding, deflate context takeover
+and reusable-buffer spans, `ws_conn_apply_handshake`, limits).
 
 ## 7. Known limitations and non-goals
 

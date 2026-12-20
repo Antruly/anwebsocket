@@ -17,7 +17,9 @@
   回 close、ping→pong、pong 消费、close 后状态处理。
 - RFC 7692 permessage-deflate 协商与原始 DEFLATE 流，支持上下文 takeover /
   no-context-takeover 语义以及解压输出上限。
-- 句柄式、无闭包的 AnLang API，带 pinned 零拷贝事件队列。
+- 句柄式、无闭包的 AnLang API，带 pinned 零拷贝事件队列、原地 `bytes` 句柄
+  span API（`mask_inplace_pat`、`ws_recv_bytes`、`write_frame_range_at`、
+  `parse_frame_bytes`）及可复用 deflate 缓冲。
 - SHA-1 通过 OpenSSL EVP，Base64 通过 `std.codec`，DEFLATE 通过 zlib 与小型 FFI
   桥接层（`ffi/`）；不手写哈希或压缩算法。
 
@@ -28,7 +30,7 @@ src/
   model.anl      常量、选项、结果/事件/帧类型
   crypto.anl     accept key（OpenSSL SHA-1 + std.codec Base64）
   utf8val.anl    流式 UTF-8 校验（SIMD ASCII + 范围 DFA）
-  mask.anl       掩码/去掩码（u32 向量批处理路径、SIMD 对照路径）
+  mask.anl       掩码/去掩码（原地 bytes XOR + 兼容复制路径）
   frame.anl      帧头/载荷解析、编码、close 载荷
   deflate.anl    RFC 7692 原始 DEFLATE/INFLATE 包装
   handshake.anl  服务端/客户端 Upgrade 握手与扩展协商
@@ -111,9 +113,10 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 
 ```lisp
 (import "conn.anl"
-  (only ws_conn_new ws_conn_apply_handshake ws_recv ws_next_event ws_has_event
-        ws_send_text ws_send_binary ws_send_ping ws_send_pong ws_send_close
-        ws_send_text_frag ws_flush ws_conn_free))
+  (only ws_conn_new ws_conn_apply_handshake ws_recv ws_recv_bytes
+        ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
+        ws_send_pong ws_send_close ws_send_text_frag ws_conn_append_frame
+        ws_flush ws_conn_free))
 (import "model.anl" (only ws_options options_default))
 
 (let opts (make ws_options
@@ -181,15 +184,20 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 
 - `frame.anl`：`parse_frame(data, off, end, role, allow_rsv1, allow_non_minimal,
   max_frame) -> ws_frame`（`status`：0 需更多字节、1 成功、2 错误）、
-  `peek_frame_header(...)`、`encode_frame(op, fin, rsv1, payload, masked, key)`、
-  `parse_close_payload`、`encode_close_payload`、`close_code_valid`、
+  `parse_frame_bytes(buf_h, off, end, ...)`、`peek_frame_header(...)`、
+  `encode_frame(op, fin, rsv1, payload, masked, key)`、
+  `append_frame_string`/`append_frame_range`、`write_frame_range_at`（预分配
+  固定缓冲）、`parse_close_payload`、`encode_close_payload`、`close_code_valid`、
   `close_code_sendable`。
 - `utf8val.anl`：`state_new`、`feed_bytes(data, off, len, state)`、
   `state_finish`、`valid`、`validate_range`。
-- `mask.anl`：`key_from_header`、`key_from_bytes`、`mask_copy`、
-  `mask_copy_phase`、`mask_copy_vec4`、`mask_copy_simd32`。
+- `mask.anl`：`key_from_header`、`key_from_bytes`、`pat_handle_new`、
+  `mask_pattern_set`、`mask_inplace_pat`、`mask_inplace`、`mask_copy_pat`、
+  `mask_copy`、`mask_copy_phase`、`mask_copy_vec4`、`mask_copy_simd32`。
 - `deflate.anl`：`zlib_deflate_new/free`、`zlib_inflate_new/free`、
-  `compress_message`、`decompress_message`、`compress_once`、`decompress_once`。
+  `compress_message`、`decompress_message`、`compress_once`、`decompress_once`、
+  `compress_message_buf`、`decompress_message_buf`、`deflate_into`、
+  `inflate_into`。
 
 ## 测试 CLI
 
@@ -205,6 +213,7 @@ open <slot 0|1> <role 0|1> [max_frame=..] [max_message=..] [nonminimal=1]
      [auto_pong=0] [auto_close=0] [deflate=1] [cnc=1] [snc=1] [cwb=9] [swb=9]
      [frag=1300] [seed=1] [utf8=0]
 recv <slot> <hex>
+recv-bytes <slot> <hex>   # 通过调用方 bytes 句柄接收（原地解掩码）
 events <slot>             # EV k op code flags payload reason ... END
 state <slot>              # STATE n
 flush <slot>              # OUT <hex>
@@ -227,34 +236,39 @@ free <slot>
 | `tests/vectors_test.py` | 161 通过，0 失败 |
 | `tests/autobahn_test.py` | 160 通过，0 失败（移植 115 个 Autobahn 1.x–10.x 具名用例） |
 | `tests/compression_test.py` | 12 通过，0 失败（RFC 7692） |
-| `tests/split_test.py` | 10 通过，0 失败（5187 个切分会话） |
-| `tests/fuzz_test.py` | 7 项检查通过，0 失败（2330 条随机/变异/合法流） |
+| `tests/split_test.py` | 20 通过，0 失败（5187 个切分会话及 recv-bytes 对照） |
+| `tests/fuzz_test.py` | 9 项检查通过，0 失败（2930 条随机/变异/合法流） |
 
 RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（包括未运行上游
 Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 基准（摘要）
 
-在 Intel Core Ultra 5 125H 上，使用 `REPEATS=3 ROUNDS=15
-./tests/bench/run_bench.sh`、`taskset -c 0`，报告中位数 / 最小值（ns/op）。
-完整口径、公平性说明与瓶颈分析见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+在 Intel Core Ultra 5 125H 上，使用 `REPEATS=3 ROUNDS=15 BENCH_CPU=2
+./tests/bench/run_bench.sh`、`taskset -c 2`，报告中位数 / 最小值（ns/op；
+运行时其它后台负载占用了 0–7 核，故选择当时最空闲的 P-core 2，驱动默认仍为
+core 0）。完整口径、公平性说明、RSS 列与瓶颈分析见
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 | 负载 | uWS 中位/最小 | anwebsocket native 中位/最小 | native 吞吐 | native / uWS |
 | --- | ---: | ---: | ---: | ---: |
-| mask_unmask_1k | 10.460 / 6.343 ns | 970.560 / 853.266 ns | 1055.1 MB/s | 0.01x |
-| mask_unmask_64k | 1453.048 / 1293.392 ns | 59660.300 / 52918.558 ns | 1098.5 MB/s | 0.02x |
-| frame_parse_small | 8.270 / 7.260 ns/frame | 6.844 / 5.948 ns/frame | 6.84 ns/frame | 1.21x |
-| text_utf8_1k | 51.046 / 45.379 ns | 74.194 / 64.588 ns | 13801.6 MB/s | 0.69x |
-| text_utf8_64k | 2679.765 / 2072.738 ns | 3663.872 / 3177.932 ns | 17887.1 MB/s | 0.73x |
-| echo_roundtrip_1k | 73.209 / 64.227 ns | 1750.701 / 1528.221 ns | 584.9 MB/s | 0.04x |
-| echo_roundtrip_64k | 6490.154 / 5681.619 ns | 101114.962 / 87337.163 ns | 648.1 MB/s | 0.06x |
-| fragment_reassembly_64k | 6803.021 / 5886.717 ns | 81465.369 / 71913.594 ns | 804.5 MB/s | 0.08x |
-| permessage_deflate_4k | 16364.955 / 14353.427 ns | 18613.640 / 16499.827 ns | 220.1 MB/s | 0.88x |
+| mask_unmask_1k | 14.283 / 11.296 ns | 18.154 / 15.405 ns | 56406.3 MB/s | 0.79x |
+| mask_unmask_64k | 1407.580 / 1204.220 ns | 1356.504 / 1165.448 ns | 48312.4 MB/s | 1.04x |
+| frame_parse_small | 7.788 / 6.637 ns/frame | 3.512 / 2.998 ns/frame | 3.51 ns/frame | 2.22x |
+| text_utf8_1k | 49.092 / 41.859 ns | 16.077 / 13.770 ns | 63694.8 MB/s | 3.05x |
+| text_utf8_64k | 2152.682 / 1899.105 ns | 693.303 / 608.007 ns | 94527.3 MB/s | 3.10x |
+| echo_roundtrip_1k | 73.398 / 61.282 ns | 58.045 / 49.380 ns | 17641.4 MB/s | 1.26x |
+| echo_roundtrip_64k | 6108.915 / 5202.273 ns | 4231.587 / 3595.062 ns | 15487.3 MB/s | 1.44x |
+| fragment_reassembly_64k | 6478.663 / 5404.900 ns | 2507.262 / 2105.775 ns | 26138.5 MB/s | 2.58x |
+| permessage_deflate_4k | 15307.920 / 13071.220 ns | 15281.105 / 13054.962 ns | 268.0 MB/s | 1.00x |
 
-本轮 **未达到** 第一阶段/第二阶段性能目标。掩码、echo 与分片重组受限于
-AnLang 字符串不可变、缺少可写字节存储原语（callgrind：`mask_copy` 约 9.2
-条指令/字节，占程序总指令 80%）；UTF-8 校验为 uWS 基线的 0.69–0.73×，原始
-deflate 为直接 zlib 基线的 0.88×。差距与所需编译器原语详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+第一阶段 **8/9 负载 ≥ 1.0×**（parse、两个 UTF-8 尺寸、echo 1 KiB/64 KiB 与
+分片重组达到 1.2×+；deflate 持平 1.00×，mask 64 KiB 为 1.04×），但因
+1 KiB 掩码仍为 0.79× 而**未全面达标**：`bytes.xor_pattern` 原语生成单累加器
+32 字节 XOR 循环并带每次调用的句柄/范围校验，而 uWebSockets 的常量长度模板
+展开为四个独立 ymm 累加器且无边界检查。第二阶段（领先 HttpArena 最顶实现
+30%）**未测量/未达到**（未构建运行 Proa/ntex/tako 等框架）。各负载峰值 RSS
+均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 贡献与许可
 
