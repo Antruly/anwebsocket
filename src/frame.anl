@@ -1,0 +1,388 @@
+(anl 1
+  (module anwebsocket.frame)
+
+  (import "model.anl"
+    (only ws_frame op_continuation op_text op_binary op_close op_ping op_pong
+          err_none err_protocol err_invalid_utf8 err_frame_too_big
+          err_invalid_close err_rsv err_opcode err_mask err_non_minimal
+          err_control close_no_status))
+  (import "mask.anl" (only key_from_header mask_copy))
+  (import "utf8val.anl" (only valid))
+
+  (fn fp_need_more (params) (ret u32) (effects) (return (const u32 0)))
+  (fn fp_ok (params) (ret u32) (effects) (return (const u32 1)))
+  (fn fp_error (params) (ret u32) (effects) (return (const u32 2)))
+
+  (fn frame_need
+    (params (err u32))
+    (ret ws_frame)
+    (effects)
+    (return (make ws_frame
+      (field status (const u32 0)) (field err err)
+      (field fin (const bool false)) (field rsv1 (const bool false))
+      (field rsv2 (const bool false)) (field rsv3 (const bool false))
+      (field opcode (const u32 0)) (field masked (const bool false))
+      (field mask_key (const u32 0)) (field header_len (const u64 0))
+      (field payload_off (const u64 0)) (field payload_len (const u64 0))
+      (field next_off (const u64 0)))))
+
+  (fn frame_error
+    (params (err u32))
+    (ret ws_frame)
+    (effects)
+    (return (make ws_frame
+      (field status (const u32 2)) (field err err)
+      (field fin (const bool false)) (field rsv1 (const bool false))
+      (field rsv2 (const bool false)) (field rsv3 (const bool false))
+      (field opcode (const u32 0)) (field masked (const bool false))
+      (field mask_key (const u32 0)) (field header_len (const u64 0))
+      (field payload_off (const u64 0)) (field payload_len (const u64 0))
+      (field next_off (const u64 0)))))
+
+  (fn opcode_valid
+    (params (op u32))
+    (ret bool)
+    (effects)
+    (return (or (le op (const u32 2))
+                (and (ge op (const u32 8)) (le op (const u32 10))))))
+
+  ;; Parse one RFC 6455 frame from data[off .. end).
+  ;; `role` is 0 for server (expects masked client frames) or 1 for client
+  ;; (expects unmasked server frames).  `allow_rsv1` must be true only when
+  ;; permessage-deflate was negotiated.  `max_frame` of 0 disables the limit.
+  (fn parse_frame
+    (params (data string) (off u64) (end u64) (role u32) (allow_rsv1 bool)
+            (allow_non_minimal bool) (max_frame u64))
+    (ret ws_frame)
+    (effects)
+    (let n (str.len data))
+    (let stop end)
+    (if (gt stop n) (do (set stop n)) (do))
+    (if (gt off stop) (do (return (call frame_need (const u32 0)))) (do))
+    (if (lt (sub stop off) (const u64 2))
+      (do (return (call frame_need (const u32 0))))
+      (do))
+    (let b0 (str.byte_at data off))
+    (let b1 (str.byte_at data (add off (const u64 1))))
+    (let fin (ne (band b0 (const u8 128)) (const u8 0)))
+    (let rsv1 (ne (band b0 (const u8 64)) (const u8 0)))
+    (let rsv2 (ne (band b0 (const u8 32)) (const u8 0)))
+    (let rsv3 (ne (band b0 (const u8 16)) (const u8 0)))
+    (let op (cast wrap u32 (band b0 (const u8 15))))
+    (let masked (ne (band b1 (const u8 128)) (const u8 0)))
+    (let len7 (cast wrap u64 (band b1 (const u8 127))))
+    ;; RSV bits
+    (if (or rsv2 rsv3) (do (return (call frame_error (call err_rsv)))) (do))
+    (if rsv1
+      (do
+        (if (or (not allow_rsv1) (and (ne op (call op_text)) (ne op (call op_binary))))
+          (do (return (call frame_error (call err_rsv))))
+          (do)))
+      (do))
+    ;; Opcode
+    (if (not (call opcode_valid op))
+      (do (return (call frame_error (call err_opcode))))
+      (do))
+    ;; Control frame rules
+    (if (ge op (const u32 8)) (do
+      (if (or (not fin) (gt len7 (const u64 125)))
+        (do (return (call frame_error (call err_control))))
+        (do)))
+      (do))
+    ;; Masking direction
+    (if (eq role (const u32 0)) (do
+      (if (not masked) (do (return (call frame_error (call err_mask)))) (do)))
+      (do
+        (if masked (do (return (call frame_error (call err_mask)))) (do))))
+    ;; Payload length and header size
+    (let hdr (const u64 2))
+    (let plen (const u64 0))
+    (let err (const u32 0))
+    (if (lt len7 (const u64 126)) (do
+      (set plen len7))
+      (do
+        (if (eq len7 (const u64 126)) (do
+          (if (lt (sub stop off) (const u64 4))
+            (do (return (call frame_need (const u32 0))))
+            (do))
+          (set hdr (const u64 4))
+          (set plen (bor (shl (cast wrap u64 (str.byte_at data (add off (const u64 2)))) (const u64 8))
+                         (cast wrap u64 (str.byte_at data (add off (const u64 3))))))
+          (if (and (not allow_non_minimal) (lt plen (const u64 126)))
+            (do (set err (call err_non_minimal)))
+            (do)))
+          (do
+            (if (lt (sub stop off) (const u64 10))
+              (do (return (call frame_need (const u32 0))))
+              (do))
+            (set hdr (const u64 10))
+            (let p0 (str.byte_at data (add off (const u64 2))))
+            (if (ne (band p0 (const u8 128)) (const u8 0))
+              (do (set err (call err_protocol)))
+              (do))
+            (let q (const u64 0))
+            (let j (const u64 0))
+            (while (lt j (const u64 8)) (do
+              (set q (bor (shl q (const u64 8))
+                          (cast wrap u64 (str.byte_at data (add off (add (const u64 2) j))))))
+              (set j (add j (const u64 1)))))
+            (set plen q)
+            (if (and (not allow_non_minimal) (le plen (const u64 65535)))
+              (do (set err (call err_non_minimal)))
+              (do))))))
+    (if (ne err (const u32 0))
+      (do (return (call frame_error err)))
+      (do))
+    (if masked (do (set hdr (add hdr (const u64 4)))) (do))
+    (if (lt (sub stop off) hdr)
+      (do (return (call frame_need (const u32 0))))
+      (do))
+    (if (gt max_frame (const u64 0)) (do
+      (if (gt plen max_frame) (do (return (call frame_error (call err_frame_too_big)))) (do)))
+      (do))
+    (let poff (add off hdr))
+    (if (gt plen (sub stop poff))
+      (do (return (call frame_need (const u32 0))))
+      (do))
+    (let mk (const u32 0))
+    (if masked (do
+      (set mk (call key_from_header data (sub poff (const u64 4)))))
+      (do))
+    (return (make ws_frame
+      (field status (const u32 1))
+      (field err (const u32 0))
+      (field fin fin)
+      (field rsv1 rsv1)
+      (field rsv2 rsv2)
+      (field rsv3 rsv3)
+      (field opcode op)
+      (field masked masked)
+      (field mask_key mk)
+      (field header_len hdr)
+      (field payload_off poff)
+      (field payload_len plen)
+      (field next_off (add poff plen)))))
+
+  ;; Parse only a frame header.  Returns status 1 with payload_len/payload_off
+  ;; when the header is complete (even if the payload is not), status 0 when
+  ;; more header bytes are needed, or status 2 on a header protocol error.
+  ;; This lets the connection validate UTF-8 on partial payload chunks before
+  ;; the complete frame arrives (Autobahn 6.4.x fail-fast cases).
+  (fn peek_frame_header
+    (params (data string) (off u64) (end u64) (role u32) (allow_rsv1 bool)
+            (allow_non_minimal bool) (max_frame u64))
+    (ret ws_frame)
+    (effects)
+    (let n (str.len data))
+    (let stop end)
+    (if (gt stop n) (do (set stop n)) (do))
+    (if (gt off stop) (do (return (call frame_need (const u32 0)))) (do))
+    (if (lt (sub stop off) (const u64 2))
+      (do (return (call frame_need (const u32 0))))
+      (do))
+    (let b0 (str.byte_at data off))
+    (let b1 (str.byte_at data (add off (const u64 1))))
+    (let fin (ne (band b0 (const u8 128)) (const u8 0)))
+    (let rsv1 (ne (band b0 (const u8 64)) (const u8 0)))
+    (let rsv2 (ne (band b0 (const u8 32)) (const u8 0)))
+    (let rsv3 (ne (band b0 (const u8 16)) (const u8 0)))
+    (let op (cast wrap u32 (band b0 (const u8 15))))
+    (let masked (ne (band b1 (const u8 128)) (const u8 0)))
+    (let len7 (cast wrap u64 (band b1 (const u8 127))))
+    (if (or rsv2 rsv3) (do (return (call frame_error (call err_rsv)))) (do))
+    (if rsv1
+      (do
+        (if (or (not allow_rsv1) (and (ne op (call op_text)) (ne op (call op_binary))))
+          (do (return (call frame_error (call err_rsv))))
+          (do)))
+      (do))
+    (if (not (call opcode_valid op))
+      (do (return (call frame_error (call err_opcode))))
+      (do))
+    (if (ge op (const u32 8)) (do
+      (if (or (not fin) (gt len7 (const u64 125)))
+        (do (return (call frame_error (call err_control))))
+        (do)))
+      (do))
+    (if (eq role (const u32 0)) (do
+      (if (not masked) (do (return (call frame_error (call err_mask)))) (do)))
+      (do
+        (if masked (do (return (call frame_error (call err_mask)))) (do))))
+    (let hdr (const u64 2))
+    (let plen (const u64 0))
+    (let err (const u32 0))
+    (if (lt len7 (const u64 126)) (do
+      (set plen len7))
+      (do
+        (if (eq len7 (const u64 126)) (do
+          (if (lt (sub stop off) (const u64 4))
+            (do (return (call frame_need (const u32 0))))
+            (do))
+          (set hdr (const u64 4))
+          (set plen (bor (shl (cast wrap u64 (str.byte_at data (add off (const u64 2)))) (const u64 8))
+                         (cast wrap u64 (str.byte_at data (add off (const u64 3))))))
+          (if (and (not allow_non_minimal) (lt plen (const u64 126)))
+            (do (set err (call err_non_minimal)))
+            (do)))
+          (do
+            (if (lt (sub stop off) (const u64 10))
+              (do (return (call frame_need (const u32 0))))
+              (do))
+            (set hdr (const u64 10))
+            (let p0 (str.byte_at data (add off (const u64 2))))
+            (if (ne (band p0 (const u8 128)) (const u8 0))
+              (do (set err (call err_protocol)))
+              (do))
+            (let q (const u64 0))
+            (let j (const u64 0))
+            (while (lt j (const u64 8)) (do
+              (set q (bor (shl q (const u64 8))
+                          (cast wrap u64 (str.byte_at data (add off (add (const u64 2) j))))))
+              (set j (add j (const u64 1)))))
+            (set plen q)
+            (if (and (not allow_non_minimal) (le plen (const u64 65535)))
+              (do (set err (call err_non_minimal)))
+              (do))))))
+    (if (ne err (const u32 0))
+      (do (return (call frame_error err)))
+      (do))
+    (if masked (do (set hdr (add hdr (const u64 4)))) (do))
+    (if (lt (sub stop off) hdr)
+      (do (return (call frame_need (const u32 0))))
+      (do))
+    (if (gt max_frame (const u64 0)) (do
+      (if (gt plen max_frame) (do (return (call frame_error (call err_frame_too_big)))) (do)))
+      (do))
+    (let poff (add off hdr))
+    (let mk (const u32 0))
+    (if masked (do
+      (set mk (call key_from_header data (sub poff (const u64 4)))))
+      (do))
+    (return (make ws_frame
+      (field status (const u32 1))
+      (field err (const u32 0))
+      (field fin fin)
+      (field rsv1 rsv1)
+      (field rsv2 rsv2)
+      (field rsv3 rsv3)
+      (field opcode op)
+      (field masked masked)
+      (field mask_key mk)
+      (field header_len hdr)
+      (field payload_off poff)
+      (field payload_len plen)
+      (field next_off (add poff plen)))))
+
+  ;; Build one frame.  `masked` controls the MASK bit; when true, `mk` is used
+  ;; as the client masking key.  Payload lengths always use minimal encoding.
+  (fn encode_frame
+    (params (op u32) (fin bool) (rsv1 bool) (payload string) (masked bool) (mk u32))
+    (ret string)
+    (effects alloc)
+    (let n (str.len payload))
+    (let h (bytes.new (add n (const u64 16))))
+    (let b0 (bor (band op (const u32 15))
+                 (bor (if fin (const u32 128) (const u32 0))
+                      (if rsv1 (const u32 64) (const u32 0)))))
+    (let b1 (if masked (const u32 128) (const u32 0)))
+    (let ok (bytes.append_u8 h b0))
+    (if (lt n (const u64 126))
+      (do
+        (set ok (bytes.append_u8 h (bor b1 (cast wrap u32 n)))))
+      (do
+        (if (le n (const u64 65535))
+          (do
+            (set ok (bytes.append_u8 h (bor b1 (const u32 126))))
+            (set ok (bytes.append_u8 h (cast wrap u32 (band (shr n (const u64 8)) (const u64 255)))))
+            (set ok (bytes.append_u8 h (cast wrap u32 (band n (const u64 255))))))
+          (do
+            (set ok (bytes.append_u8 h (bor b1 (const u32 127))))
+            (let sh (const u64 56))
+            (let j (const u64 0))
+            (while (lt j (const u64 8)) (do
+              (set ok (bytes.append_u8 h (cast wrap u32 (band (shr n sh) (const u64 255)))))
+              (set sh (sub sh (const u64 8)))
+              (set j (add j (const u64 1)))))))))
+    (if masked (do
+      (set ok (bytes.append_u8 h (band (shr mk (const u32 24)) (const u32 255))))
+      (set ok (bytes.append_u8 h (band (shr mk (const u32 16)) (const u32 255))))
+      (set ok (bytes.append_u8 h (band (shr mk (const u32 8)) (const u32 255))))
+      (set ok (bytes.append_u8 h (band mk (const u32 255))))
+      (let mp (call mask_copy payload (const u64 0) n mk))
+      (set ok (bytes.append_str h mp)))
+      (do
+        (set ok (bytes.append_str h payload))))
+    (let out (bytes.take_string h))
+    (bytes.free h)
+    (return out))
+
+  ;; Close payload helpers -------------------------------------------------
+
+  (type struct close_info
+    (field valid bool)
+    (field err u32)
+    (field code u32)
+    (field reason string))
+
+  (fn close_code_valid
+    (params (code u32))
+    (ret bool)
+    (effects)
+    (if (and (ge code (const u32 1000)) (le code (const u32 1003))) (do (return (const bool true))) (do))
+    (if (and (ge code (const u32 1007)) (le code (const u32 1014))) (do (return (const bool true))) (do))
+    (if (and (ge code (const u32 3000)) (le code (const u32 4999))) (do (return (const bool true))) (do))
+    (return (const bool false)))
+
+  ;; Code 0 means "no status code"; non-zero codes must be sendable.
+  (fn close_code_sendable
+    (params (code u32))
+    (ret bool)
+    (effects)
+    (if (eq code (const u32 0)) (do (return (const bool true))) (do))
+    (return (call close_code_valid code)))
+
+  ;; Parse a close frame payload.  Empty payload is valid (code 1005, no
+  ;; status code present); length 1 is a protocol error; length >= 2 carries a
+  ;; big-endian code and a UTF-8 reason.
+  (fn parse_close_payload
+    (params (payload string))
+    (ret close_info)
+    (effects alloc)
+    (let n (str.len payload))
+    (if (eq n (const u64 0))
+      (do (return (make close_info (field valid (const bool true)) (field err (const u32 0))
+                                  (field code (call close_no_status)) (field reason ""))))
+      (do))
+    (if (eq n (const u64 1))
+      (do (return (make close_info (field valid (const bool false)) (field err (const u32 5))
+                                  (field code (const u32 0)) (field reason ""))))
+      (do))
+    (let code (bor (shl (cast wrap u32 (str.byte_at payload (const u64 0))) (const u32 8))
+                   (cast wrap u32 (str.byte_at payload (const u64 1)))))
+    (if (not (call close_code_valid code))
+      (do (return (make close_info (field valid (const bool false)) (field err (const u32 5))
+                                  (field code code) (field reason ""))))
+      (do))
+    (let reason (str.slice payload (const u64 2) (sub n (const u64 2))))
+    (if (not (call valid reason))
+      (do (return (make close_info (field valid (const bool false)) (field err (call err_invalid_utf8))
+                                  (field code code) (field reason reason))))
+      (do))
+    (return (make close_info (field valid (const bool true)) (field err (const u32 0))
+                             (field code code) (field reason reason))))
+
+  (fn encode_close_payload
+    (params (code u32) (reason string))
+    (ret string)
+    (effects alloc)
+    (if (eq code (const u32 0))
+      (do (return ""))
+      (do))
+    (let h (bytes.new (add (str.len reason) (const u64 4))))
+    (let ok (bytes.append_u8 h (band (shr code (const u32 8)) (const u32 255))))
+    (set ok (bytes.append_u8 h (band code (const u32 255))))
+    (set ok (bytes.append_str h reason))
+    (let out (bytes.take_string h))
+    (bytes.free h)
+    (return out))
+)

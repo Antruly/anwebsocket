@@ -1,0 +1,200 @@
+(anl 1
+  (module anwebsocket.mask)
+
+  (import "bit.anl" (only bswap_u32 bswap_u64))
+
+  ;; RFC 6455 section 5.3 masking.
+  ;;
+  ;; Payload bytes are XORed with the 4-byte masking key, repeated.  The key is
+  ;; represented as a big-endian u32 (k0 in bits 31..24, k3 in bits 7..0), the
+  ;; same order as the four key bytes on the wire.
+  ;;
+  ;; AnLang strings are immutable and there is no byte-store primitive, so
+  ;; unmasking/masking produces a new string.  The hot loop XORs 8 bytes at a
+  ;; time with str.load_u64_le and appends through the bytes builder.
+
+  (fn key_from_bytes
+    (params (k0 u32) (k1 u32) (k2 u32) (k3 u32))
+    (ret u32)
+    (effects)
+    (return (bor (shl (band k0 (const u32 255)) (const u32 24))
+                 (bor (shl (band k1 (const u32 255)) (const u32 16))
+                      (bor (shl (band k2 (const u32 255)) (const u32 8))
+                           (band k3 (const u32 255)))))))
+
+  (fn key_from_header
+    (params (s string) (off u64))
+    (ret u32)
+    (effects)
+    (let b0 (cast wrap u32 (str.byte_at s off)))
+    (let b1 (cast wrap u32 (str.byte_at s (add off (const u64 1)))))
+    (let b2 (cast wrap u32 (str.byte_at s (add off (const u64 2)))))
+    (let b3 (cast wrap u32 (str.byte_at s (add off (const u64 3)))))
+    (return (call key_from_bytes b0 b1 b2 b3)))
+
+  (fn key_byte
+    (params (mk u32) (idx u32))
+    (ret u32)
+    (effects)
+    (let p (band idx (const u32 3)))
+    (return (band (shr mk (sub (const u32 24) (mul p (const u32 8)))) (const u32 255))))
+
+  ;; A little-endian 32-bit word whose in-memory bytes are the key starting at
+  ;; phase 0..3: k[p], k[p+1], k[p+2], k[p+3].
+  (fn mask_word32
+    (params (mk u32) (phase u32))
+    (ret u32)
+    (effects)
+    (let b0 (call key_byte mk phase))
+    (let b1 (call key_byte mk (add phase (const u32 1))))
+    (let b2 (call key_byte mk (add phase (const u32 2))))
+    (let b3 (call key_byte mk (add phase (const u32 3))))
+    (return (bor b0 (bor (shl b1 (const u32 8))
+                         (bor (shl b2 (const u32 16)) (shl b3 (const u32 24)))))))
+
+  (fn mask_word64
+    (params (mk u32) (phase u32))
+    (ret u64)
+    (effects)
+    (let w (cast wrap u64 (call mask_word32 mk phase)))
+    (return (bor w (shl w (const u64 32)))))
+
+  (fn append_u64_le
+    (params (h i64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let ok (bytes.append_u8 h (cast wrap u32 (band v (const u64 255)))))
+    (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 8)) (const u64 255)))))
+    (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 16)) (const u64 255)))))
+    (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 24)) (const u64 255)))))
+    (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 32)) (const u64 255)))))
+    (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 40)) (const u64 255)))))
+    (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 48)) (const u64 255)))))
+    (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 56)) (const u64 255)))))
+    (return (const unit)))
+
+  (fn mask_byte_at
+    (params (mk u32) (phase u32))
+    (ret u32)
+    (effects)
+    (return (band (shr mk (sub (const u32 24) (mul (band phase (const u32 3)) (const u32 8)))) (const u32 255))))
+
+  ;; Unmask/mask copy: produce data[off .. off+len) XOR key.  `mk` is the key
+  ;; in wire order (k0 in the high byte).  The XOR phase always starts at 0 for
+  ;; a frame payload, regardless of `off` in the input buffer.
+  (fn mask_copy_phase
+    (params (data string) (off u64) (len u64) (mk u32) (p0 u32))
+    (ret string)
+    (effects alloc)
+    (if (eq len (const u64 0)) (do (return "")) (do))
+    (let n (str.len data))
+    (let stop (add off len))
+    (if (gt stop n) (do (set stop n)) (do))
+    (let take (sub stop off))
+    (if (eq mk (const u32 0)) (do
+      (return (str.slice data off take)))
+      (do))
+    ;; u32 vector path: load 4 payload bytes, XOR with the rotated key word,
+    ;; append 4 u32 byte elements per batch, then convert with the runtime's
+    ;; SIMD truncating vec->string helper.
+    (let v (vec.new_u32 (add take (const u64 8))))
+    (let i (const u64 0))
+    (let ph (band p0 (const u32 3)))
+    (let m32 (call mask_word32 mk ph))
+    (while (le (add i (const u64 4)) take) (do
+      (let x (str.load_u32_le data (add off i)))
+      (let y (bxor x m32))
+      (let ok (vec.append_u32_4 v (band y (const u32 255))
+                                     (band (shr y (const u32 8)) (const u32 255))
+                                     (band (shr y (const u32 16)) (const u32 255))
+                                     (band (shr y (const u32 24)) (const u32 255))))
+      (set i (add i (const u64 4)))))
+    (let p64 (cast wrap u64 ph))
+    (while (lt i take) (do
+      (let b (cast wrap u32 (str.byte_at data (add off i))))
+      (let kb (call mask_byte_at mk (cast wrap u32 (band (add i p64) (const u64 3)))))
+      (let ok2 (vec.push_u32 v (bxor b kb)))
+      (set i (add i (const u64 1)))))
+    (let out (vec.slice_to_string_u32 v (const u64 0) take))
+    (vec.free_u32 v)
+    (return out))
+
+  (fn mask_copy
+    (params (data string) (off u64) (len u64) (mk u32))
+    (ret string)
+    (effects alloc)
+    (return (call mask_copy_phase data off len mk (const u32 0))))
+
+  ;; Alternate implementation using std.vec u32 and 4-byte batch appends.  It
+  ;; is kept for benchmark/cross-check comparisons.
+  (fn mask_copy_vec4
+    (params (data string) (off u64) (len u64) (mk u32))
+    (ret string)
+    (effects alloc)
+    (if (eq len (const u64 0)) (do (return "")) (do))
+    (let n (str.len data))
+    (let stop (add off len))
+    (if (gt stop n) (do (set stop n)) (do))
+    (let take (sub stop off))
+    (if (eq mk (const u32 0)) (do (return (str.slice data off take))) (do))
+    (let v (vec.new_u32 (add take (const u64 8))))
+    (let i (const u64 0))
+    (let m32 (call mask_word32 mk (const u32 0)))
+    (while (le (add i (const u64 4)) take) (do
+      (let x (str.load_u32_le data (add off i)))
+      (let y (bxor x m32))
+      (let ok (vec.append_u32_4 v (band y (const u32 255))
+                                     (band (shr y (const u32 8)) (const u32 255))
+                                     (band (shr y (const u32 16)) (const u32 255))
+                                     (band (shr y (const u32 24)) (const u32 255))))
+      (set i (add i (const u64 4)))))
+    (while (lt i take) (do
+      (let b (cast wrap u32 (str.byte_at data (add off i))))
+      (let kb (call mask_byte_at mk (cast wrap u32 (band i (const u64 3)))))
+      (let ok2 (vec.push_u32 v (bxor b kb)))
+      (set i (add i (const u64 1)))))
+    (let out (vec.slice_to_string_u32 v (const u64 0) take))
+    (vec.free_u32 v)
+    (return out))
+
+  ;; SIMD u8x32 XOR of 32-byte blocks into a bytes builder.  The byte extraction
+  ;; loop is scalar because AnLang has no vector-store primitive; the function
+  ;; exists to validate the SIMD masking path and is exercised by tests.
+  (fn mask_copy_simd32
+    (params (data string) (off u64) (len u64) (mk u32))
+    (ret string)
+    (effects alloc)
+    (if (eq len (const u64 0)) (do (return "")) (do))
+    (let n (str.len data))
+    (let stop (add off len))
+    (if (gt stop n) (do (set stop n)) (do))
+    (let take (sub stop off))
+    (if (eq mk (const u32 0)) (do (return (str.slice data off take))) (do))
+    (let h (bytes.new (add take (const u64 8))))
+    (let i (const u64 0))
+    (let pat_bytes (vec.new_u32 (const u64 32)))
+    (let pi (const u64 0))
+    (while (lt pi (const u64 32)) (do
+      (let pv (call mask_byte_at mk (cast wrap u32 (band pi (const u64 3)))))
+      (let pok (vec.push_u32 pat_bytes pv))
+      (set pi (add pi (const u64 1)))))
+    (let pat_str (vec.slice_to_string_u32 pat_bytes (const u64 0) (const u64 32)))
+    (let patv (simd.load_str32 pat_str (const u64 0)))
+    (while (le (add i (const u64 32)) take) (do
+      (let v (simd.load_str32 data (add off i)))
+      (let x (simd.xor v patv))
+      (let j (const u64 0))
+      (while (lt j (const u64 32)) (do
+        (let ok (bytes.append_u8 h (simd.extract x j)))
+        (set j (add j (const u64 1)))))
+      (set i (add i (const u64 32)))))
+    (while (lt i take) (do
+      (let b (cast wrap u32 (str.byte_at data (add off i))))
+      (let kb (call mask_byte_at mk (cast wrap u32 (band i (const u64 3)))))
+      (let ok2 (bytes.append_u8 h (bxor b kb)))
+      (set i (add i (const u64 1)))))
+    (vec.free_u32 pat_bytes)
+    (let out (bytes.take_string h))
+    (bytes.free h)
+    (return out))
+)

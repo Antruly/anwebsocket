@@ -1,0 +1,232 @@
+(anl 1
+  (module anwebsocket.model)
+
+  ;; Protocol constants and small value types shared by all anwebsocket modules.
+
+  ;; Roles
+  (fn role_server (params) (ret u32) (effects) (return (const u32 0)))
+  (fn role_client (params) (ret u32) (effects) (return (const u32 1)))
+
+  ;; RFC 6455 opcodes
+  (fn op_continuation (params) (ret u32) (effects) (return (const u32 0)))
+  (fn op_text (params) (ret u32) (effects) (return (const u32 1)))
+  (fn op_binary (params) (ret u32) (effects) (return (const u32 2)))
+  (fn op_close (params) (ret u32) (effects) (return (const u32 8)))
+  (fn op_ping (params) (ret u32) (effects) (return (const u32 9)))
+  (fn op_pong (params) (ret u32) (effects) (return (const u32 10)))
+
+  ;; Protocol errors (also used as internal event error codes)
+  (fn err_none (params) (ret u32) (effects) (return (const u32 0)))
+  (fn err_protocol (params) (ret u32) (effects) (return (const u32 1)))
+  (fn err_invalid_utf8 (params) (ret u32) (effects) (return (const u32 2)))
+  (fn err_frame_too_big (params) (ret u32) (effects) (return (const u32 3)))
+  (fn err_message_too_big (params) (ret u32) (effects) (return (const u32 4)))
+  (fn err_invalid_close (params) (ret u32) (effects) (return (const u32 5)))
+  (fn err_rsv (params) (ret u32) (effects) (return (const u32 6)))
+  (fn err_opcode (params) (ret u32) (effects) (return (const u32 7)))
+  (fn err_mask (params) (ret u32) (effects) (return (const u32 8)))
+  (fn err_non_minimal (params) (ret u32) (effects) (return (const u32 9)))
+  (fn err_fragmentation (params) (ret u32) (effects) (return (const u32 10)))
+  (fn err_control (params) (ret u32) (effects) (return (const u32 11)))
+  (fn err_deflate (params) (ret u32) (effects) (return (const u32 12)))
+  (fn err_closed (params) (ret u32) (effects) (return (const u32 13)))
+  (fn err_need_more (params) (ret u32) (effects) (return (const u32 14)))
+
+  ;; Close status codes
+  (fn close_normal (params) (ret u32) (effects) (return (const u32 1000)))
+  (fn close_going_away (params) (ret u32) (effects) (return (const u32 1001)))
+  (fn close_protocol (params) (ret u32) (effects) (return (const u32 1002)))
+  (fn close_unsupported (params) (ret u32) (effects) (return (const u32 1003)))
+  (fn close_no_status (params) (ret u32) (effects) (return (const u32 1005)))
+  (fn close_abnormal (params) (ret u32) (effects) (return (const u32 1006)))
+  (fn close_invalid_payload (params) (ret u32) (effects) (return (const u32 1007)))
+  (fn close_policy (params) (ret u32) (effects) (return (const u32 1008)))
+  (fn close_too_big (params) (ret u32) (effects) (return (const u32 1009)))
+  (fn close_extension (params) (ret u32) (effects) (return (const u32 1010)))
+  (fn close_internal (params) (ret u32) (effects) (return (const u32 1011)))
+  (fn close_tls (params) (ret u32) (effects) (return (const u32 1015)))
+
+  (fn error_close_code
+    (params (e u32))
+    (ret u32)
+    (effects)
+    (if (eq e (call err_invalid_utf8)) (do (return (call close_invalid_payload))) (do))
+    (if (eq e (call err_frame_too_big)) (do (return (call close_too_big))) (do))
+    (if (eq e (call err_message_too_big)) (do (return (call close_too_big))) (do))
+    (if (eq e (call err_deflate)) (do (return (call close_invalid_payload))) (do))
+    (if (eq e (call err_invalid_close)) (do (return (call close_protocol))) (do))
+    (return (call close_protocol)))
+
+  ;; Event kinds
+  (fn ev_none (params) (ret u32) (effects) (return (const u32 0)))
+  (fn ev_message_start (params) (ret u32) (effects) (return (const u32 1)))
+  (fn ev_fragment (params) (ret u32) (effects) (return (const u32 2)))
+  (fn ev_message_complete (params) (ret u32) (effects) (return (const u32 3)))
+  (fn ev_ping (params) (ret u32) (effects) (return (const u32 4)))
+  (fn ev_pong (params) (ret u32) (effects) (return (const u32 5)))
+  (fn ev_close (params) (ret u32) (effects) (return (const u32 6)))
+  (fn ev_error (params) (ret u32) (effects) (return (const u32 7)))
+
+  (fn ev_flag_fin (params) (ret u32) (effects) (return (const u32 1)))
+  (fn ev_flag_compressed (params) (ret u32) (effects) (return (const u32 2)))
+
+  ;; Handshake error identifiers
+  (fn hs_err_none (params) (ret u32) (effects) (return (const u32 0)))
+  (fn hs_err_partial (params) (ret u32) (effects) (return (const u32 1)))
+  (fn hs_err_too_large (params) (ret u32) (effects) (return (const u32 2)))
+  (fn hs_err_method (params) (ret u32) (effects) (return (const u32 3)))
+  (fn hs_err_version (params) (ret u32) (effects) (return (const u32 4)))
+  (fn hs_err_websocket_version (params) (ret u32) (effects) (return (const u32 5)))
+  (fn hs_err_upgrade (params) (ret u32) (effects) (return (const u32 6)))
+  (fn hs_err_connection (params) (ret u32) (effects) (return (const u32 7)))
+  (fn hs_err_key (params) (ret u32) (effects) (return (const u32 8)))
+  (fn hs_err_host (params) (ret u32) (effects) (return (const u32 9)))
+  (fn hs_err_syntax (params) (ret u32) (effects) (return (const u32 10)))
+  (fn hs_err_status (params) (ret u32) (effects) (return (const u32 11)))
+  (fn hs_err_accept (params) (ret u32) (effects) (return (const u32 12)))
+  (fn hs_err_protocol (params) (ret u32) (effects) (return (const u32 13)))
+  (fn hs_err_extension (params) (ret u32) (effects) (return (const u32 14)))
+
+  ;; Connection handshake states
+  (fn st_open (params) (ret u32) (effects) (return (const u32 0)))
+  (fn st_close_sent (params) (ret u32) (effects) (return (const u32 1)))
+  (fn st_closed (params) (ret u32) (effects) (return (const u32 2)))
+  (fn st_failed (params) (ret u32) (effects) (return (const u32 3)))
+
+  ;; Connection options.  max_frame/max_message are hard limits; a zero value
+  ;; means "use the library default" in ws_conn_new.
+  (type struct ws_options
+    (field max_frame u64)
+    (field max_message u64)
+    (field allow_non_minimal bool)
+    (field auto_pong bool)
+    (field auto_close_reply bool)
+    (field permessage_deflate bool)
+    (field client_no_context_takeover bool)
+    (field server_no_context_takeover bool)
+    (field client_max_window_bits u32)
+    (field server_max_window_bits u32)
+    (field auto_fragment_size u64)
+    (field mask_seed u32)
+    (field validate_utf8 bool))
+
+  (fn options_default
+    (params)
+    (ret ws_options)
+    (effects)
+    (return (make ws_options
+      (field max_frame (const u64 16777216))
+      (field max_message (const u64 67108864))
+      (field allow_non_minimal (const bool false))
+      (field auto_pong (const bool true))
+      (field auto_close_reply (const bool true))
+      (field permessage_deflate (const bool false))
+      (field client_no_context_takeover (const bool false))
+      (field server_no_context_takeover (const bool false))
+      (field client_max_window_bits (const u32 15))
+      (field server_max_window_bits (const u32 15))
+      (field auto_fragment_size (const u64 0))
+      (field mask_seed (const u32 0))
+      (field validate_utf8 (const bool true)))))
+
+  (fn default_max_frame (params) (ret u64) (effects) (return (const u64 16777216)))
+  (fn default_max_message (params) (ret u64) (effects) (return (const u64 67108864)))
+
+  ;; A parsed RFC 6455 frame.  payload_off/payload_len are relative to the
+  ;; buffer passed to parse; payload itself is unmasked/copy when needed.
+  (type struct ws_frame
+    (field status u32)
+    (field err u32)
+    (field fin bool)
+    (field rsv1 bool)
+    (field rsv2 bool)
+    (field rsv3 bool)
+    (field opcode u32)
+    (field masked bool)
+    (field mask_key u32)
+    (field header_len u64)
+    (field payload_off u64)
+    (field payload_len u64)
+    (field next_off u64))
+
+  ;; Public event returned by ws_next_event.
+  (type struct ws_event
+    (field kind u32)
+    (field opcode u32)
+    (field code u32)
+    (field flags u32)
+    (field payload string)
+    (field reason string))
+
+  ;; Handshake configuration and result.
+  (type struct ws_server_opts
+    (field subprotocol string)
+    (field enable_deflate bool)
+    (field no_context_takeover bool)
+    (field server_max_window_bits u32)
+    (field client_max_window_bits u32)
+    (field max_header_bytes u64))
+
+  (type struct ws_client_opts
+    (field host string)
+    (field target string)
+    (field origin string)
+    (field subprotocols string)
+    (field offer_deflate bool)
+    (field client_no_context_takeover bool)
+    (field server_no_context_takeover bool)
+    (field client_max_window_bits u32)
+    (field server_max_window_bits u32))
+
+  (type struct ws_handshake
+    (field ok bool)
+    (field err u32)
+    (field http_status u32)
+    (field response string)
+    (field target string)
+    (field origin string)
+    (field key string)
+    (field accept string)
+    (field protocol string)
+    (field extensions string)
+    (field deflate bool)
+    (field server_no_context_takeover bool)
+    (field client_no_context_takeover bool)
+    (field server_max_window_bits u32)
+    (field client_max_window_bits u32)
+    (field header_len u64))
+
+  (fn server_opts_default
+    (params)
+    (ret ws_server_opts)
+    (effects)
+    (return (make ws_server_opts
+      (field subprotocol "")
+      (field enable_deflate (const bool false))
+      (field no_context_takeover (const bool true))
+      (field server_max_window_bits (const u32 15))
+      (field client_max_window_bits (const u32 15))
+      (field max_header_bytes (const u64 65536)))))
+
+  (fn client_opts_default
+    (params)
+    (ret ws_client_opts)
+    (effects)
+    (return (make ws_client_opts
+      (field host "localhost")
+      (field target "/")
+      (field origin "")
+      (field subprotocols "")
+      (field offer_deflate (const bool false))
+      (field client_no_context_takeover (const bool true))
+      (field server_no_context_takeover (const bool true))
+      (field client_max_window_bits (const u32 15))
+      (field server_max_window_bits (const u32 15)))))
+
+  ;; RFC 6455 section 1.3 GUID used to derive Sec-WebSocket-Accept.
+  (fn ws_guid
+    (params)
+    (ret string)
+    (effects)
+    (return "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+)

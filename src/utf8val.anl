@@ -1,0 +1,194 @@
+(anl 1
+  (module anwebsocket.utf8val)
+
+  (type struct utf8_state
+    (field need u32)
+    (field lo u32)
+    (field hi u32)
+    (field ok bool))
+
+  (type struct utf8_result
+    (field ok bool)
+    (field bad_off u64)
+    (field need u32)
+    (field lo u32)
+    (field hi u32))
+
+  (type struct utf8_lead
+    (field ok bool)
+    (field need u32)
+    (field lo u32)
+    (field hi u32))
+
+  ;; Strict RFC 3629 UTF-8 validation (rejects overlong forms, UTF-16
+  ;; surrogates and code points above U+10FFFF) with an incremental state
+  ;; machine that can be carried across WebSocket fragments and TCP chunks.
+  ;;
+  ;; State is (need, lo, hi): `need` continuation bytes remain; the next byte
+  ;; must be in [lo, hi]; subsequent continuation bytes use 0x80..0xBF.
+
+  (fn state_new
+    (params)
+    (ret utf8_state)
+    (effects)
+    (return (make utf8_state
+      (field need (const u32 0))
+      (field lo (const u32 128))
+      (field hi (const u32 191))
+      (field ok (const bool true)))))
+
+  (fn state_finish
+    (params (st utf8_state))
+    (ret bool)
+    (effects)
+    (let need (get st need))
+    (let ok (get st ok))
+    (drop st)
+    (return (and ok (eq need (const u32 0)))))
+
+  ;; Classify a non-ASCII lead byte.  Range restrictions that distinguish
+  ;; overlongs, surrogates and >U+10FFFF are applied to the second byte.
+  (fn lead_byte
+    (params (b u32))
+    (ret utf8_lead)
+    (effects)
+    (if (and (ge b (const u32 194)) (le b (const u32 223)))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 1))
+                                (field lo (const u32 128)) (field hi (const u32 191)))))
+      (do))
+    (if (and (ge b (const u32 225)) (le b (const u32 236)))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 2))
+                                (field lo (const u32 128)) (field hi (const u32 191)))))
+      (do))
+    (if (and (ge b (const u32 238)) (le b (const u32 239)))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 2))
+                                (field lo (const u32 128)) (field hi (const u32 191)))))
+      (do))
+    (if (and (ge b (const u32 241)) (le b (const u32 243)))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 3))
+                                (field lo (const u32 128)) (field hi (const u32 191)))))
+      (do))
+    (if (eq b (const u32 224))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 2))
+                                (field lo (const u32 160)) (field hi (const u32 191)))))
+      (do))
+    (if (eq b (const u32 237))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 2))
+                                (field lo (const u32 128)) (field hi (const u32 159)))))
+      (do))
+    (if (eq b (const u32 240))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 3))
+                                (field lo (const u32 144)) (field hi (const u32 191)))))
+      (do))
+    (if (eq b (const u32 244))
+      (do (return (make utf8_lead (field ok (const bool true)) (field need (const u32 3))
+                                (field lo (const u32 128)) (field hi (const u32 143)))))
+      (do))
+    (return (make utf8_lead (field ok (const bool false)) (field need (const u32 0))
+                            (field lo (const u32 128)) (field hi (const u32 191)))))
+
+  ;; Skip a run of ASCII bytes starting at i, using 32-byte SIMD blocks when
+  ;; possible.  Returns the index of the first byte >= 0x80 or end.
+  (fn ascii_run
+    (params (data string) (i u64) (end u64))
+    (ret u64)
+    (effects)
+    (let j i)
+    (let done (const bool false))
+    (let k (const u64 0))
+    (let hm (const u32 0))
+    (while (and (not done) (le (add j (const u64 32)) end)) (do
+      (let v (simd.load_str32 data j))
+      (set hm (simd.movemask (simd.gt v (simd.splat_u8_32 (const u32 127)))))
+      (if (eq hm (const u32 0))
+        (do (set j (add j (const u64 32))))
+        (do
+          (set k (const u64 0))
+          (while (and (lt k (const u64 32)) (lt (cast wrap u32 (str.byte_at data (add j k))) (const u32 128)))
+            (do (set k (add k (const u64 1)))))
+          (set j (add j k))
+          (set done (const bool true))))))
+    (return j))
+
+  ;; Validate data[off .. off+len) starting from an existing state.
+  ;; `bad_off` is the absolute byte offset in `data` of the first invalid byte
+  ;; when `ok` is false, otherwise 0.
+  (fn feed_bytes
+    (params (data string) (off u64) (len u64) (in utf8_state))
+    (ret utf8_result)
+    (effects)
+    (let n (str.len data))
+    (let end (add off len))
+    (if (gt end n) (do (set end n)) (do))
+    (let i off)
+    (let need (get in need))
+    (let lo (get in lo))
+    (let hi (get in hi))
+    (let ok (get in ok))
+    (drop in)
+    (let bad (const u64 0))
+    (let b (const u32 0))
+    (while (and ok (lt i end)) (do
+      (if (eq need (const u32 0)) (do
+        (set i (call ascii_run data i end)))
+        (do))
+      (if (and ok (lt i end)) (do
+        (set b (cast wrap u32 (str.byte_at data i)))
+        (if (eq need (const u32 0)) (do
+          (if (lt b (const u32 128))
+            (do)
+            (do
+              (let lead (call lead_byte b))
+              (if (get lead ok)
+                (do
+                  (set need (get lead need))
+                  (set lo (get lead lo))
+                  (set hi (get lead hi)))
+                (do
+                  (set ok (const bool false))
+                  (set bad i)))
+              (drop lead))))
+          (do
+            (if (or (lt b lo) (gt b hi))
+              (do
+                (set ok (const bool false))
+                (set bad i))
+              (do
+                (set need (sub need (const u32 1)))
+                (if (gt need (const u32 0))
+                  (do
+                    (set lo (const u32 128))
+                    (set hi (const u32 191)))
+                  (do))))))
+        (set i (add i (const u64 1))))
+        (do))))
+    (return (make utf8_result
+      (field ok ok)
+      (field bad_off bad)
+      (field need need)
+      (field lo lo)
+      (field hi hi))))
+
+  ;; Validate a full byte range as one complete UTF-8 string.
+  (fn validate_range
+    (params (data string) (off u64) (len u64))
+    (ret bool)
+    (effects)
+    (let r (call feed_bytes data off len (call state_new)))
+    (let ok (get r ok))
+    (let need (get r need))
+    (drop r)
+    (return (and ok (eq need (const u32 0)))))
+
+  (fn valid
+    (params (data string))
+    (ret bool)
+    (effects)
+    (return (call validate_range data (const u64 0) (str.len data))))
+
+  (fn valid_slice
+    (params (data string) (off u64) (len u64))
+    (ret bool)
+    (effects)
+    (return (call validate_range data off len)))
+)
