@@ -52,6 +52,18 @@
       (ret c-int64)
       (effects alloc)
       (unwind none))
+    (fn inflate_to_buf
+      (symbol "anws_inflate_to_buf")
+      (params (ctx c-int64) (in_h c-int64) (out_h c-int64) (max_out c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn inflate_stored_len
+      (symbol "anws_inflate_stored_len")
+      (params (ctx c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
     (fn inflate_free
       (symbol "anws_inflate_free")
       (params (ctx c-int64))
