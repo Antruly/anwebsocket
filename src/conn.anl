@@ -1,0 +1,1047 @@
+(anl 1
+  (module anwebsocket.conn)
+
+  (import "model.anl"
+    (only ws_options ws_handshake ws_event
+          role_server role_client
+          op_continuation op_text op_binary op_close op_ping op_pong
+          err_none err_protocol err_invalid_utf8 err_frame_too_big
+          err_message_too_big err_invalid_close err_rsv err_opcode err_mask
+          err_non_minimal err_fragmentation err_control err_deflate err_closed
+          close_no_status
+          ev_none ev_message_start ev_fragment ev_message_complete ev_ping
+          ev_pong ev_close ev_error ev_flag_fin ev_flag_compressed
+          error_close_code st_open st_close_sent st_closed st_failed
+          default_max_frame default_max_message))
+  (import "frame.anl"
+    (only fp_need_more fp_ok fp_error parse_frame peek_frame_header encode_frame
+          close_info parse_close_payload encode_close_payload
+          close_code_sendable close_code_valid))
+  (import "mask.anl" (only mask_copy mask_copy_phase))
+  (import "utf8val.anl"
+    (only utf8_state utf8_result state_new feed_bytes state_finish valid))
+  (import "deflate.anl"
+    (only zlib_deflate_new zlib_deflate_free zlib_inflate_new zlib_inflate_free
+          compress_message decompress_message))
+
+  ;; ------------------------------------------------------------------
+  ;; Connection state layout in a std.vec of u32 cells.
+  ;; ------------------------------------------------------------------
+  (fn s_magic (params) (ret u64) (effects) (return (const u64 0)))
+  (fn s_role (params) (ret u64) (effects) (return (const u64 1)))
+  (fn s_state (params) (ret u64) (effects) (return (const u64 2)))
+  (fn s_flags (params) (ret u64) (effects) (return (const u64 3)))
+  (fn s_maxf (params) (ret u64) (effects) (return (const u64 4)))
+  (fn s_maxm (params) (ret u64) (effects) (return (const u64 6)))
+  (fn s_frag (params) (ret u64) (effects) (return (const u64 8)))
+  (fn s_mask_seed (params) (ret u64) (effects) (return (const u64 10)))
+  (fn s_mask_ctr (params) (ret u64) (effects) (return (const u64 11)))
+  (fn s_def_on (params) (ret u64) (effects) (return (const u64 12)))
+  (fn s_out_wb (params) (ret u64) (effects) (return (const u64 13)))
+  (fn s_in_wb (params) (ret u64) (effects) (return (const u64 14)))
+  (fn s_out_noctx (params) (ret u64) (effects) (return (const u64 15)))
+  (fn s_in_noctx (params) (ret u64) (effects) (return (const u64 16)))
+  (fn s_out_ctx (params) (ret u64) (effects) (return (const u64 17)))
+  (fn s_in_ctx (params) (ret u64) (effects) (return (const u64 19)))
+  (fn s_pend (params) (ret u64) (effects) (return (const u64 21)))
+  (fn s_msgbuf (params) (ret u64) (effects) (return (const u64 23)))
+  (fn s_msglen (params) (ret u64) (effects) (return (const u64 25)))
+  (fn s_msg_active (params) (ret u64) (effects) (return (const u64 27)))
+  (fn s_msg_op (params) (ret u64) (effects) (return (const u64 28)))
+  (fn s_msg_comp (params) (ret u64) (effects) (return (const u64 29)))
+  (fn s_u8_need (params) (ret u64) (effects) (return (const u64 30)))
+  (fn s_u8_lo (params) (ret u64) (effects) (return (const u64 31)))
+  (fn s_u8_hi (params) (ret u64) (effects) (return (const u64 32)))
+  (fn s_u8_ok (params) (ret u64) (effects) (return (const u64 33)))
+  (fn s_close_recv (params) (ret u64) (effects) (return (const u64 34)))
+  (fn s_close_sent (params) (ret u64) (effects) (return (const u64 35)))
+  (fn s_close_code (params) (ret u64) (effects) (return (const u64 36)))
+  (fn s_outbuf (params) (ret u64) (effects) (return (const u64 37)))
+  (fn s_evh (params) (ret u64) (effects) (return (const u64 39)))
+  (fn s_ev_head (params) (ret u64) (effects) (return (const u64 41)))
+  (fn s_ev_tail (params) (ret u64) (effects) (return (const u64 42)))
+  (fn s_pv_active (params) (ret u64) (effects) (return (const u64 43)))
+  (fn s_pv_validated (params) (ret u64) (effects) (return (const u64 44)))
+  (fn s_pv_need (params) (ret u64) (effects) (return (const u64 46)))
+  (fn s_pv_lo (params) (ret u64) (effects) (return (const u64 47)))
+  (fn s_pv_hi (params) (ret u64) (effects) (return (const u64 48)))
+  (fn s_pv_ok (params) (ret u64) (effects) (return (const u64 49)))
+  (fn s_size (params) (ret u64) (effects) (return (const u64 64)))
+  (fn ev_rec (params) (ret u64) (effects) (return (const u64 8)))
+
+  (fn sg
+    (params (h i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (return (cast wrap u64 (vec.get_u32 h i (const u32 0)))))
+
+  (fn ss
+    (params (h i64) (i u64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (let ok (vec.set_u32 h i (cast wrap u32 v)))
+    (return (const unit)))
+
+  (fn sg64
+    (params (h i64) (i u64))
+    (ret u64)
+    (effects alloc)
+    (let lo (call sg h i))
+    (let hi (call sg h (add i (const u64 1))))
+    (return (bor lo (shl hi (const u64 32)))))
+
+  (fn ss64
+    (params (h i64) (i u64) (v u64))
+    (ret unit)
+    (effects alloc)
+    (call ss h i (band v (const u64 4294967295)))
+    (call ss h (add i (const u64 1)) (shr v (const u64 32)))
+    (return (const unit)))
+
+  (fn sgi (params (h i64) (i u64)) (ret i64) (effects alloc)
+    (return (cast wrap i64 (call sg64 h i))))
+  (fn ssi (params (h i64) (i u64) (v i64)) (ret unit) (effects alloc)
+    (call ss64 h i (cast wrap u64 v))
+    (return (const unit)))
+
+  (fn sgb (params (h i64) (i u64)) (ret bool) (effects alloc)
+    (return (ne (call sg h i) (const u64 0))))
+  (fn ssb (params (h i64) (i u64) (b bool)) (ret unit) (effects alloc)
+    (call ss h i (if b (const u64 1) (const u64 0)))
+    (return (const unit)))
+
+  (fn flag_bit
+    (params (bit u32))
+    (ret u64)
+    (effects)
+    (return (cast wrap u64 (band bit (const u32 31)))))
+
+  (fn flag_auto_pong (params) (ret u32) (effects) (return (const u32 1)))
+  (fn flag_auto_close (params) (ret u32) (effects) (return (const u32 2)))
+  (fn flag_non_min (params) (ret u32) (effects) (return (const u32 4)))
+  (fn flag_utf8 (params) (ret u32) (effects) (return (const u32 8)))
+
+  (fn has_flag
+    (params (h i64) (bit u32))
+    (ret bool)
+    (effects alloc)
+    (let fl (call sg h (call s_flags)))
+    (let mask (cast wrap u64 (band (const u32 1) (const u32 31))))
+    (drop mask)
+    (return (ne (band fl (cast wrap u64 bit)) (const u64 0))))
+
+  ;; ------------------------------------------------------------------
+  ;; Event queue (pinned strings; zero-copy payload spans).
+  ;; ------------------------------------------------------------------
+  (fn pin_str
+    (params (s string))
+    (ret i64)
+    (effects alloc)
+    (if (eq (str.len s) (const u64 0)) (do (return (const i64 0))) (do))
+    (return (str.pin s)))
+
+  (fn ev_push
+    (params (h i64) (kind u32) (op u32) (code u32) (flags u32) (payload string) (reason string))
+    (ret unit)
+    (effects alloc)
+    (let evh (call sgi h (call s_evh)))
+    (let tail (call sg h (call s_ev_tail)))
+    (let pid (call pin_str payload))
+    (let rid (call pin_str reason))
+    (let pu (cast wrap u64 pid))
+    (let ru (cast wrap u64 rid))
+    (let ok (vec.push_u32 evh (cast wrap u32 kind)))
+    (set ok (vec.push_u32 evh (cast wrap u32 op)))
+    (set ok (vec.push_u32 evh (cast wrap u32 code)))
+    (set ok (vec.push_u32 evh (cast wrap u32 flags)))
+    (set ok (vec.push_u32 evh (cast wrap u32 (band pu (const u64 4294967295)))))
+    (set ok (vec.push_u32 evh (cast wrap u32 (shr pu (const u64 32)))))
+    (set ok (vec.push_u32 evh (cast wrap u32 (band ru (const u64 4294967295)))))
+    (set ok (vec.push_u32 evh (cast wrap u32 (shr ru (const u64 32)))))
+    (call ss h (call s_ev_tail) (add tail (const u64 8)))
+    (return (const unit)))
+
+  (fn ev_empty
+    (params)
+    (ret ws_event)
+    (effects)
+    (return (make ws_event (field kind (const u32 0)) (field opcode (const u32 0))
+      (field code (const u32 0)) (field flags (const u32 0))
+      (field payload "") (field reason ""))))
+
+  (fn ws_has_event
+    (params (h i64))
+    (ret bool)
+    (effects alloc)
+    (return (lt (call sg h (call s_ev_head)) (call sg h (call s_ev_tail)))))
+
+  ;; Pop the next event.  Pinned payload/reason references are released after
+  ;; the string view is copied out of the pin table; strings live for the
+  ;; program lifetime, so the returned views stay valid.
+  (fn ws_next_event
+    (params (h i64))
+    (ret ws_event)
+    (effects alloc)
+    (let head (call sg h (call s_ev_head)))
+    (let tail (call sg h (call s_ev_tail)))
+    (if (ge head tail) (do (return (call ev_empty))) (do))
+    (let evh (call sgi h (call s_evh)))
+    (let kind (cast wrap u32 (vec.get_u32 evh head (const u32 0))))
+    (let op (cast wrap u32 (vec.get_u32 evh (add head (const u64 1)) (const u32 0))))
+    (let code (cast wrap u32 (vec.get_u32 evh (add head (const u64 2)) (const u32 0))))
+    (let flags (cast wrap u32 (vec.get_u32 evh (add head (const u64 3)) (const u32 0))))
+    (let plo (cast wrap u64 (vec.get_u32 evh (add head (const u64 4)) (const u32 0))))
+    (let phi (cast wrap u64 (vec.get_u32 evh (add head (const u64 5)) (const u32 0))))
+    (let rlo (cast wrap u64 (vec.get_u32 evh (add head (const u64 6)) (const u32 0))))
+    (let rhi (cast wrap u64 (vec.get_u32 evh (add head (const u64 7)) (const u32 0))))
+    (let pid (cast wrap i64 (bor plo (shl phi (const u64 32)))))
+    (let rid (cast wrap i64 (bor rlo (shl rhi (const u64 32)))))
+    (let payload (if (ne pid (const i64 0)) (str.pinned pid) ""))
+    (let reason (if (ne rid (const i64 0)) (str.pinned rid) ""))
+    (if (ne pid (const i64 0)) (do (str.unpin pid)) (do))
+    (if (ne rid (const i64 0)) (do (str.unpin rid)) (do))
+    (let nhead (add head (const u64 8)))
+    (if (ge nhead tail) (do
+      (vec.clear_u32 evh)
+      (call ss h (call s_ev_head) (const u64 0))
+      (call ss h (call s_ev_tail) (const u64 0)))
+      (do (call ss h (call s_ev_head) nhead)))
+    (return (make ws_event (field kind kind) (field opcode op) (field code code)
+      (field flags flags) (field payload payload) (field reason reason))))
+
+  ;; ------------------------------------------------------------------
+  ;; Outbox helpers (auto pong / auto close replies)
+  ;; ------------------------------------------------------------------
+  (fn out_append
+    (params (h i64) (s string))
+    (ret unit)
+    (effects alloc)
+    (if (eq (str.len s) (const u64 0)) (do (return (const unit))) (do))
+    (let ob (call sgi h (call s_outbuf)))
+    (let ok (bytes.append_str ob s))
+    (return (const unit)))
+
+  (fn ws_flush
+    (params (h i64))
+    (ret string)
+    (effects alloc)
+    (let ob (call sgi h (call s_outbuf)))
+    (if (eq (bytes.len ob) (const u64 0)) (do (return "")) (do))
+    (let r (bytes.take_string ob))
+    (bytes.free ob)
+    (let nb (bytes.new (const u64 256)))
+    (call ssi h (call s_outbuf) nb)
+    (return r))
+
+  (fn ws_take_out
+    (params (h i64))
+    (ret string)
+    (effects alloc)
+    (return (call ws_flush h)))
+
+  ;; ------------------------------------------------------------------
+  ;; Construction
+  ;; ------------------------------------------------------------------
+  (fn clamp_wb
+    (params (wb u32))
+    (ret u32)
+    (effects)
+    (if (lt wb (const u32 8)) (do (return (const u32 15))) (do))
+    (if (gt wb (const u32 15)) (do (return (const u32 15))) (do))
+    (return wb))
+
+  (fn ws_conn_new
+    (params (role u32) (opts ws_options))
+    (ret i64)
+    (effects alloc)
+    (let maxf (get opts max_frame))
+    (let maxm (get opts max_message))
+    (let nonmin (get opts allow_non_minimal))
+    (let apong (get opts auto_pong))
+    (let aclose (get opts auto_close_reply))
+    (let defon (get opts permessage_deflate))
+    (let cnc (get opts client_no_context_takeover))
+    (let snc (get opts server_no_context_takeover))
+    (let cwb (call clamp_wb (get opts client_max_window_bits)))
+    (let swb (call clamp_wb (get opts server_max_window_bits)))
+    (let frag (get opts auto_fragment_size))
+    (let seed (get opts mask_seed))
+    (let vutf8 (get opts validate_utf8))
+    (drop opts)
+    (if (eq maxf (const u64 0)) (do (set maxf (call default_max_frame))) (do))
+    (if (eq maxm (const u64 0)) (do (set maxm (call default_max_message))) (do))
+    (if (eq seed (const u32 0)) (do (set seed (const u32 2654435769))) (do))
+    (let h (vec.new_u32 (const u64 64)))
+    (let i (const u64 0))
+    (while (lt i (call s_size)) (do
+      (let ok (vec.push_u32 h (const u32 0)))
+      (set i (add i (const u64 1)))))
+    (call ss h (call s_magic) (const u64 1380271955))
+    (call ss h (call s_role) (cast wrap u64 role))
+    (call ss h (call s_state) (const u64 0))
+    (let fl (const u64 0))
+    (if apong (do (set fl (bor fl (cast wrap u64 (call flag_auto_pong))))) (do))
+    (if aclose (do (set fl (bor fl (cast wrap u64 (call flag_auto_close))))) (do))
+    (if nonmin (do (set fl (bor fl (cast wrap u64 (call flag_non_min))))) (do))
+    (if vutf8 (do (set fl (bor fl (cast wrap u64 (call flag_utf8))))) (do))
+    (call ss h (call s_flags) fl)
+    (call ss64 h (call s_maxf) maxf)
+    (call ss64 h (call s_maxm) maxm)
+    (call ss64 h (call s_frag) frag)
+    (call ss h (call s_mask_seed) (cast wrap u64 seed))
+    (if defon
+      (do
+        (call ss h (call s_def_on) (const u64 1))
+        (if (eq role (call role_server))
+          (do
+            (call ss h (call s_out_wb) (cast wrap u64 swb))
+            (call ss h (call s_in_wb) (cast wrap u64 cwb))
+            (call ssb h (call s_out_noctx) snc)
+            (call ssb h (call s_in_noctx) cnc))
+          (do
+            (call ss h (call s_out_wb) (cast wrap u64 cwb))
+            (call ss h (call s_in_wb) (cast wrap u64 swb))
+            (call ssb h (call s_out_noctx) cnc)
+            (call ssb h (call s_in_noctx) snc))))
+      (do
+        (call ss h (call s_out_wb) (const u64 15))
+        (call ss h (call s_in_wb) (const u64 15))))
+    (call ss h (call s_u8_need) (const u64 0))
+    (call ss h (call s_u8_lo) (const u64 128))
+    (call ss h (call s_u8_hi) (const u64 191))
+    (call ss h (call s_u8_ok) (const u64 1))
+    (call ssi h (call s_outbuf) (bytes.new (const u64 256)))
+    (call ssi h (call s_evh) (vec.new_u32 (const u64 128)))
+    (return h))
+
+  ;; Apply negotiated permessage-deflate parameters from a handshake result.
+  (fn ws_conn_apply_handshake
+    (params (h i64) (hs ws_handshake))
+    (ret unit)
+    (effects alloc)
+    (let defon (get hs deflate))
+    (let snc (get hs server_no_context_takeover))
+    (let cnc (get hs client_no_context_takeover))
+    (let swb (call clamp_wb (get hs server_max_window_bits)))
+    (let cwb (call clamp_wb (get hs client_max_window_bits)))
+    (drop hs)
+    (if defon
+      (do
+        (call ss h (call s_def_on) (const u64 1))
+        (if (eq (call sg h (call s_role)) (const u64 0))
+          (do
+            (call ss h (call s_out_wb) (cast wrap u64 swb))
+            (call ss h (call s_in_wb) (cast wrap u64 cwb))
+            (call ssb h (call s_out_noctx) snc)
+            (call ssb h (call s_in_noctx) cnc))
+          (do
+            (call ss h (call s_out_wb) (cast wrap u64 cwb))
+            (call ss h (call s_in_wb) (cast wrap u64 swb))
+            (call ssb h (call s_out_noctx) cnc)
+            (call ssb h (call s_in_noctx) snc))))
+      (do
+        (call ss h (call s_def_on) (const u64 0))))
+    (return (const unit)))
+
+  (fn ws_conn_state
+    (params (h i64))
+    (ret u32)
+    (effects alloc)
+    (return (cast wrap u32 (call sg h (call s_state)))))
+
+  ;; ------------------------------------------------------------------
+  ;; Outgoing frame generation
+  ;; ------------------------------------------------------------------
+  (fn next_mask_key
+    (params (h i64))
+    (ret u32)
+    (effects alloc)
+    (let ctr (add (call sg h (call s_mask_ctr)) (const u64 1)))
+    (call ss h (call s_mask_ctr) ctr)
+    (let seed (call sg h (call s_mask_seed)))
+    (let k (bxor (band seed (const u64 4294967295))
+                 (band (mul ctr (const u64 2654435761)) (const u64 4294967295))))
+    (return (cast wrap u32 k)))
+
+  ;; Low-level frame encoder honoring the connection role (client frames are
+  ;; masked).  Does not change connection state.
+  (fn conn_encode_frame
+    (params (h i64) (op u32) (fin bool) (rsv1 bool) (payload string))
+    (ret string)
+    (effects alloc)
+    (let role (cast wrap u32 (call sg h (call s_role))))
+    (if (eq role (call role_client)) (do
+      (let mk (call next_mask_key h))
+      (return (call encode_frame op fin rsv1 payload (const bool true) mk)))
+      (do))
+    (return (call encode_frame op fin rsv1 payload (const bool false) (const u32 0))))
+
+  (fn concat_fragment_frames
+    (params (h i64) (op u32) (data string) (rsv1 bool) (chunk u64))
+    (ret string)
+    (effects alloc)
+    (let n (str.len data))
+    (if (or (le chunk (const u64 0)) (le n chunk)) (do
+      (return (call conn_encode_frame h op (const bool true) rsv1 data)))
+      (do))
+    (let out "")
+    (let pos (const u64 0))
+    (let first (const bool true))
+    (while (lt pos n) (do
+      (let rem (sub n pos))
+      (let take (if (gt rem chunk) chunk rem))
+      (let piece (str.slice data pos take))
+      (let fin (eq take rem))
+      (let opc (if first op (call op_continuation)))
+      (let f (call conn_encode_frame h opc fin (and first rsv1) piece))
+      (set out (str.concat out f))
+      (set first (const bool false))
+      (set pos (add pos take))))
+    (return out))
+
+  ;; Compress a data message when permessage-deflate is active.  Returns the
+  ;; encoded wire string and sets compressed=true so the caller can select
+  ;; RSV1.  Empty payloads still produce a valid compressed frame.
+  (fn send_data_message
+    (params (h i64) (op u32) (payload string))
+    (ret string)
+    (effects alloc)
+    (let defon (ne (call sg h (call s_def_on)) (const u64 0)))
+    (let data payload)
+    (let rsv1 (const bool false))
+    (if defon (do
+      (let noctx (call sgb h (call s_out_noctx)))
+      (let wb (cast wrap u32 (call sg h (call s_out_wb))))
+      (let use_ctx (const i64 0))
+      (if noctx (do
+        (set use_ctx (call zlib_deflate_new wb (const i32 -1))))
+        (do
+          (set use_ctx (call sgi h (call s_out_ctx)))
+          (if (eq use_ctx (const i64 0)) (do
+            (set use_ctx (call zlib_deflate_new wb (const i32 -1)))
+            (call ssi h (call s_out_ctx) use_ctx))
+            (do))))
+      (if (eq use_ctx (const i64 0)) (do (return "")) (do))
+      (let comp (call compress_message use_ctx payload))
+      (if noctx (do (call zlib_deflate_free use_ctx)) (do))
+      (if (and (eq (str.len comp) (const u64 0)) (gt (str.len payload) (const u64 0))) (do
+        (return ""))
+        (do))
+      (set data comp)
+      (set rsv1 (const bool true)))
+      (do))
+    (let frag (call sg64 h (call s_frag)))
+    (return (call concat_fragment_frames h op data rsv1 frag)))
+
+  (fn ws_send_text
+    (params (h i64) (payload string))
+    (ret string)
+    (effects alloc)
+    (return (call send_data_message h (call op_text) payload)))
+
+  (fn ws_send_binary
+    (params (h i64) (payload string))
+    (ret string)
+    (effects alloc)
+    (return (call send_data_message h (call op_binary) payload)))
+
+  (fn ws_send_text_frag
+    (params (h i64) (payload string) (chunk u64))
+    (ret string)
+    (effects alloc)
+    (return (call concat_fragment_frames h (call op_text) payload (const bool false) chunk)))
+
+  (fn ws_send_binary_frag
+    (params (h i64) (payload string) (chunk u64))
+    (ret string)
+    (effects alloc)
+    (return (call concat_fragment_frames h (call op_binary) payload (const bool false) chunk)))
+
+  (fn ws_send_ping
+    (params (h i64) (payload string))
+    (ret string)
+    (effects alloc)
+    (if (gt (str.len payload) (const u64 125)) (do (return "")) (do))
+    (return (call conn_encode_frame h (call op_ping) (const bool true) (const bool false) payload)))
+
+  (fn ws_send_pong
+    (params (h i64) (payload string))
+    (ret string)
+    (effects alloc)
+    (if (gt (str.len payload) (const u64 125)) (do (return "")) (do))
+    (return (call conn_encode_frame h (call op_pong) (const bool true) (const bool false) payload)))
+
+  (fn ws_send_close
+    (params (h i64) (code u32) (reason string))
+    (ret string)
+    (effects alloc)
+    (if (eq code (const u32 0)) (do
+      (if (gt (str.len reason) (const u64 0)) (do (return "")) (do)))
+      (do
+        (if (not (call close_code_sendable code)) (do (return "")) (do))
+        (if (gt (str.len reason) (const u64 123)) (do (return "")) (do))
+        (if (not (call valid reason)) (do (return "")) (do))))
+    (let payload (call encode_close_payload code reason))
+    (let frame (call conn_encode_frame h (call op_close) (const bool true) (const bool false) payload))
+    (call ssb h (call s_close_sent) (const bool true))
+    (if (eq (call ws_conn_state h) (call st_open)) (do
+      (call ss h (call s_state) (cast wrap u64 (call st_close_sent))))
+      (do))
+    (return frame))
+
+  ;; Queue a pong reply into the outbox (for application-level helpers).
+  (fn ws_queue_pong
+    (params (h i64) (payload string))
+    (ret unit)
+    (effects alloc)
+    (if (gt (str.len payload) (const u64 125)) (do (return (const unit))) (do))
+    (let f (call conn_encode_frame h (call op_pong) (const bool true) (const bool false) payload))
+    (call out_append h f)
+    (return (const unit)))
+
+  (fn ws_queue_close
+    (params (h i64) (code u32) (reason string))
+    (ret unit)
+    (effects alloc)
+    (let f (call ws_send_close h code reason))
+    (call out_append h f)
+    (return (const unit)))
+
+  ;; ------------------------------------------------------------------
+  ;; Inbound state helpers
+  ;; ------------------------------------------------------------------
+  (fn frame_payload
+    (params (data string) (masked bool) (poff u64) (plen u64) (mk u32))
+    (ret string)
+    (effects alloc)
+    (if (eq plen (const u64 0)) (do (return "")) (do))
+    (if masked (do (return (call mask_copy data poff plen mk))) (do))
+    (return (str.slice data poff plen)))
+
+  (fn load_u8_state
+    (params (h i64))
+    (ret utf8_state)
+    (effects alloc)
+    (let need (cast wrap u32 (call sg h (call s_u8_need))))
+    (let lo (cast wrap u32 (call sg h (call s_u8_lo))))
+    (let hi (cast wrap u32 (call sg h (call s_u8_hi))))
+    (let ok (call sgb h (call s_u8_ok)))
+    (return (make utf8_state (field need need) (field lo lo) (field hi hi) (field ok ok))))
+
+  (fn store_u8_state
+    (params (h i64) (r utf8_result))
+    (ret unit)
+    (effects alloc)
+    (let ok (get r ok))
+    (let need (get r need))
+    (let lo (get r lo))
+    (let hi (get r hi))
+    (drop r)
+    (call ssb h (call s_u8_ok) ok)
+    (call ss h (call s_u8_need) (cast wrap u64 need))
+    (call ss h (call s_u8_lo) (cast wrap u64 lo))
+    (call ss h (call s_u8_hi) (cast wrap u64 hi))
+    (return (const unit)))
+
+  (fn reset_u8_state
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (call ssb h (call s_u8_ok) (const bool true))
+    (call ss h (call s_u8_need) (const u64 0))
+    (call ss h (call s_u8_lo) (const u64 128))
+    (call ss h (call s_u8_hi) (const u64 191))
+    (return (const unit)))
+
+  (fn reset_msg_state
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (call ss h (call s_msg_active) (const u64 0))
+    (call ss h (call s_msg_op) (const u64 0))
+    (call ss h (call s_msg_comp) (const u64 0))
+    (call ss h (call s_msglen) (const u64 0))
+    (call ss64 h (call s_msglen) (const u64 0))
+    (call reset_u8_state h)
+    (return (const unit)))
+
+  (fn conn_fail
+    (params (h i64) (err u32))
+    (ret unit)
+    (effects alloc)
+    (call ev_push h (call ev_error) (const u32 0) err (const u32 0) "" "")
+    (let st (call ws_conn_state h))
+    (if (and (eq st (call st_open)) (not (call sgb h (call s_close_sent)))) (do
+      (if (call has_flag h (call flag_auto_close)) (do
+        (let cc (call error_close_code err))
+        (let payload (call encode_close_payload cc ""))
+        (let f (call conn_encode_frame h (call op_close) (const bool true) (const bool false) payload))
+        (call out_append h f)
+        (call ssb h (call s_close_sent) (const bool true)))
+        (do)))
+      (do))
+    (call ss h (call s_state) (cast wrap u64 (call st_failed)))
+    (return (const unit)))
+
+  (fn msg_check_add
+    (params (h i64) (addn u64))
+    (ret bool)
+    (effects alloc)
+    (let maxm (call sg64 h (call s_maxm)))
+    (let cur (call sg64 h (call s_msglen)))
+    (if (gt addn maxm) (do (return (const bool false))) (do))
+    (if (gt cur (sub maxm addn)) (do (return (const bool false))) (do))
+    (call ss64 h (call s_msglen) (add cur addn))
+    (return (const bool true)))
+
+  (fn msg_append
+    (params (h i64) (payload string))
+    (ret unit)
+    (effects alloc)
+    (let mb (call sgi h (call s_msgbuf)))
+    (if (eq mb (const i64 0)) (do
+      (set mb (bytes.new (add (str.len payload) (const u64 32))))
+      (call ssi h (call s_msgbuf) mb))
+      (do))
+    (let ok (bytes.append_str mb payload))
+    (return (const unit)))
+
+  (fn msg_take_reset
+    (params (h i64))
+    (ret string)
+    (effects alloc)
+    (let mb (call sgi h (call s_msgbuf)))
+    (if (eq mb (const i64 0)) (do (return "")) (do))
+    (let s (bytes.take_string mb))
+    (bytes.free mb)
+    (call ssi h (call s_msgbuf) (const i64 0))
+    (return s))
+
+  (fn get_out_deflate_ctx
+    (params (h i64) (fresh bool))
+    (ret i64)
+    (effects alloc)
+    (let wb (cast wrap u32 (call sg h (call s_out_wb))))
+    (if fresh (do (return (call zlib_deflate_new wb (const i32 -1)))) (do))
+    (let ctx (call sgi h (call s_out_ctx)))
+    (if (eq ctx (const i64 0)) (do
+      (set ctx (call zlib_deflate_new wb (const i32 -1)))
+      (call ssi h (call s_out_ctx) ctx))
+      (do))
+    (return ctx))
+
+  (fn get_in_deflate_ctx
+    (params (h i64) (fresh bool))
+    (ret i64)
+    (effects alloc)
+    (let wb (cast wrap u32 (call sg h (call s_in_wb))))
+    (if fresh (do (return (call zlib_inflate_new wb))) (do))
+    (let ctx (call sgi h (call s_in_ctx)))
+    (if (eq ctx (const i64 0)) (do
+      (set ctx (call zlib_inflate_new wb))
+      (call ssi h (call s_in_ctx) ctx))
+      (do))
+    (return ctx))
+
+  ;; Validate a payload chunk for a text message.  Incomplete sequences are
+  ;; carried in connection state; `final` also requires the state to finish.
+  (fn utf8_feed_payload
+    (params (h i64) (payload string) (final bool))
+    (ret bool)
+    (effects alloc)
+    (if (not (call has_flag h (call flag_utf8))) (do (return (const bool true))) (do))
+    (let st (call load_u8_state h))
+    (let r (call feed_bytes payload (const u64 0) (str.len payload) st))
+    (let ok (get r ok))
+    (call store_u8_state h r)
+    (if (not ok) (do (return (const bool false))) (do))
+    (if final (do
+      (if (not (call sgb h (call s_u8_ok))) (do (return (const bool false))) (do))
+      (let need (call sg h (call s_u8_need)))
+      (return (eq need (const u64 0))))
+      (do))
+    (return (const bool true)))
+
+  ;; Finish a compressed message: inflate, validate UTF-8 if text, emit event.
+  (fn finish_compressed_message
+    (params (h i64) (op u32))
+    (ret unit)
+    (effects alloc)
+    (let comp (call msg_take_reset h))
+    (call ss h (call s_msglen) (const u64 0))
+    (let noctx (call sgb h (call s_in_noctx)))
+    (let ctx (call get_in_deflate_ctx h noctx))
+    (if (eq ctx (const i64 0)) (do
+      (call conn_fail h (call err_deflate))
+      (return (const unit)))
+      (do))
+    (let maxm (call sg64 h (call s_maxm)))
+    (let ir (call decompress_message ctx comp maxm))
+    (if noctx (do (call zlib_inflate_free ctx)) (do))
+    (let iok (get ir ok))
+    (let idata (get ir data))
+    (drop ir)
+    (if (not iok) (do
+      (call conn_fail h (call err_deflate))
+      (return (const unit)))
+      (do))
+    (if (and (eq op (call op_text)) (call has_flag h (call flag_utf8))) (do
+      (if (not (call valid idata)) (do
+        (call conn_fail h (call err_invalid_utf8))
+        (return (const unit)))
+        (do)))
+      (do))
+    (call ev_push h (call ev_message_complete) op (const u32 0)
+      (cast wrap u32 (call ev_flag_compressed)) idata "")
+    (call reset_msg_state h)
+    (return (const unit)))
+
+  ;; Process one validated frame.  `data` is the buffer containing the frame at
+  ;; payload offset `poff`; `plen` bytes are unmasked on demand.
+  (fn process_frame
+    (params (h i64) (data string) (fmasked bool) (fmk u32) (poff u64) (plen u64)
+            (ffin bool) (frsv1 bool) (fop u32))
+    (ret unit)
+    (effects alloc)
+    (let st (call ws_conn_state h))
+    (if (or (eq st (call st_closed)) (eq st (call st_failed)))
+      (do (return (const unit)))
+      (do))
+    ;; Close is processed in both open and close-sent states.
+    (if (eq fop (call op_close)) (do
+      (let plc (call frame_payload data fmasked poff plen fmk))
+      (let ci (call parse_close_payload plc))
+      (let cok (get ci valid))
+      (let cerr (get ci err))
+      (let ccode (get ci code))
+      (let creason (get ci reason))
+      (drop ci)
+      (if (not cok) (do
+        (call conn_fail h cerr)
+        (return (const unit)))
+        (do))
+      (call ss h (call s_close_recv) (const u64 1))
+      (call ss h (call s_close_code) (cast wrap u64 ccode))
+      (call ev_push h (call ev_close) (call op_close) ccode (const u32 0) "" creason)
+      (if (eq st (call st_open)) (do
+        (if (and (call has_flag h (call flag_auto_close))
+                 (not (call sgb h (call s_close_sent)))) (do
+          (let reply_code (if (and (ne ccode (call close_no_status)) (call close_code_sendable ccode)) ccode (const u32 0)))
+          (let rp (call encode_close_payload reply_code ""))
+          (let rf (call conn_encode_frame h (call op_close) (const bool true) (const bool false) rp))
+          (call out_append h rf)
+          (call ssb h (call s_close_sent) (const bool true)))
+          (do))
+        (call ss h (call s_state) (cast wrap u64 (call st_closed))))
+        (do
+          (call ss h (call s_state) (cast wrap u64 (call st_closed)))))
+      (return (const unit)))
+      (do))
+    ;; Frames received after we sent a close are ignored except close.
+    (if (ne st (call st_open)) (do (return (const unit))) (do))
+    (if (eq fop (call op_ping)) (do
+      (let plp (call frame_payload data fmasked poff plen fmk))
+      (call ev_push h (call ev_ping) (call op_ping) (const u32 0) (const u32 0) plp "")
+      (if (call has_flag h (call flag_auto_pong)) (do
+        (let pf (call conn_encode_frame h (call op_pong) (const bool true) (const bool false) plp))
+        (call out_append h pf))
+        (do))
+      (return (const unit)))
+      (do))
+    (if (eq fop (call op_pong)) (do
+      (let plo (call frame_payload data fmasked poff plen fmk))
+      (call ev_push h (call ev_pong) (call op_pong) (const u32 0) (const u32 0) plo "")
+      (return (const unit)))
+      (do))
+    (let pld (call frame_payload data fmasked poff plen fmk))
+    (let flags (const u32 0))
+    (if ffin (do (set flags (bor flags (call ev_flag_fin)))) (do))
+    (if frsv1 (do (set flags (bor flags (call ev_flag_compressed)))) (do))
+    (if (or (eq fop (call op_text)) (eq fop (call op_binary))) (do
+      ;; New data message.
+      (if (ne (call sg h (call s_msg_active)) (const u64 0)) (do
+        (call conn_fail h (call err_fragmentation))
+        (return (const unit)))
+        (do))
+      (call ss h (call s_msg_active) (const u64 1))
+      (call ss h (call s_msg_op) (cast wrap u64 fop))
+      (call ss h (call s_msg_comp) (if frsv1 (const u64 1) (const u64 0)))
+      (call ss64 h (call s_msglen) (const u64 0))
+      (if (ne plen (const u64 0)) (do
+        (if (not (call msg_check_add h plen)) (do
+          (call conn_fail h (call err_message_too_big))
+          (return (const unit)))
+          (do)))
+        (do))
+      (call reset_u8_state h)
+      ;; Validate before emitting any event for this frame so partial-frame
+      ;; fail-fast and whole-frame delivery produce identical event streams.
+      (if (and (eq fop (call op_text)) (not frsv1)) (do
+        (if (not (call utf8_feed_payload h pld ffin)) (do
+          (call conn_fail h (call err_invalid_utf8))
+          (return (const unit)))
+          (do)))
+        (do))
+      (call ev_push h (call ev_message_start) fop (const u32 0)
+        (if frsv1 (call ev_flag_compressed) (const u32 0)) "" "")
+      (if frsv1 (do
+        (if (ne plen (const u64 0)) (do (call msg_append h pld)) (do))
+        (call ev_push h (call ev_fragment) fop (const u32 0) flags pld "")
+        (if ffin (do
+          (call finish_compressed_message h fop))
+          (do)))
+        (do
+          (call ev_push h (call ev_fragment) fop (const u32 0) flags pld "")
+          (if ffin (do
+            ;; Single complete frame: avoid copying an unmasked payload.
+            (let full pld)
+            (if (ne (call sgi h (call s_msgbuf)) (const i64 0)) (do
+              (call msg_append h pld)
+              (set full (call msg_take_reset h)))
+              (do))
+            (call ss64 h (call s_msglen) (const u64 0))
+            (call ev_push h (call ev_message_complete) fop (const u32 0) (const u32 0) full "")
+            (call reset_msg_state h))
+            (do
+              (call msg_append h pld)))))
+      (return (const unit)))
+      (do))
+    (if (eq fop (call op_continuation)) (do
+      (if (eq (call sg h (call s_msg_active)) (const u64 0)) (do
+        (call conn_fail h (call err_fragmentation))
+        (return (const unit)))
+        (do))
+      (let mop (cast wrap u32 (call sg h (call s_msg_op))))
+      (let mcomp (ne (call sg h (call s_msg_comp)) (const u64 0)))
+      (if (ne plen (const u64 0)) (do
+        (if (not (call msg_check_add h plen)) (do
+          (call conn_fail h (call err_message_too_big))
+          (return (const unit)))
+          (do)))
+        (do))
+      (let fflags (if ffin (call ev_flag_fin) (const u32 0)))
+      (if ffin (do (set fflags (bor fflags (call ev_flag_fin)))) (do))
+      (if mcomp (do
+        (if (ne plen (const u64 0)) (do (call msg_append h pld)) (do))
+        (call ev_push h (call ev_fragment) mop (const u32 0) fflags pld "")
+        (if ffin (do (call finish_compressed_message h mop)) (do)))
+        (do
+          (if (eq mop (call op_text)) (do
+            (if (not (call utf8_feed_payload h pld ffin)) (do
+              (call conn_fail h (call err_invalid_utf8))
+              (return (const unit)))
+              (do)))
+            (do))
+          (call ev_push h (call ev_fragment) mop (const u32 0) fflags pld "")
+          (if ffin (do
+            (call msg_append h pld)
+            (let full2 (call msg_take_reset h))
+            (call ev_push h (call ev_message_complete) mop (const u32 0) (const u32 0) full2 "")
+            (call reset_msg_state h))
+            (do
+              (call msg_append h pld)))))
+      (return (const unit)))
+      (do))
+    (return (const unit)))
+
+  ;; Partial-frame UTF-8 probe: while a text frame is still arriving in
+  ;; pieces, validate the available unmasked payload bytes against a scratch
+  ;; copy of the message's UTF-8 state.  This makes invalid sequences fail
+  ;; immediately (Autobahn 6.4.x) without committing the state twice.
+  (fn pv_reset
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (call ss h (call s_pv_active) (const u64 0))
+    (call ss64 h (call s_pv_validated) (const u64 0))
+    (call ss h (call s_pv_need) (const u64 0))
+    (call ss h (call s_pv_lo) (const u64 128))
+    (call ss h (call s_pv_ok) (const u64 1))
+    (return (const unit)))
+
+  (fn pv_load
+    (params (h i64))
+    (ret utf8_state)
+    (effects alloc)
+    (return (make utf8_state
+      (field need (cast wrap u32 (call sg h (call s_pv_need))))
+      (field lo (cast wrap u32 (call sg h (call s_pv_lo))))
+      (field hi (cast wrap u32 (call sg h (call s_pv_hi))))
+      (field ok (call sgb h (call s_pv_ok))))))
+
+  (fn pv_store
+    (params (h i64) (r utf8_result))
+    (ret unit)
+    (effects alloc)
+    (let ok (get r ok))
+    (let need (get r need))
+    (let lo (get r lo))
+    (let hi (get r hi))
+    (drop r)
+    (call ssb h (call s_pv_ok) ok)
+    (call ss h (call s_pv_need) (cast wrap u64 need))
+    (call ss h (call s_pv_lo) (cast wrap u64 lo))
+    (call ss h (call s_pv_hi) (cast wrap u64 hi))
+    (return (const unit)))
+
+  ;; Returns 0 when no error was found in the partial frame, or the protocol
+  ;; error id (invalid utf8 / header error) that must fail the connection.
+  (fn pv_probe
+    (params (h i64) (data string) (pos u64) (total u64) (role u32)
+            (allow_rsv1 bool) (allow_nm bool) (maxf u64))
+    (ret u32)
+    (effects alloc)
+    (let pk (call peek_frame_header data pos total role allow_rsv1 allow_nm maxf))
+    (let pst (get pk status))
+    (let perr (get pk err))
+    (let prsv1 (get pk rsv1))
+    (let pop (get pk opcode))
+    (let pmasked (get pk masked))
+    (let pmk (get pk mask_key))
+    (let ppoff (get pk payload_off))
+    (let pplen (get pk payload_len))
+    (drop pk)
+    (if (eq pst (const u32 0)) (do (return (const u32 0))) (do))
+    (if (eq pst (const u32 2)) (do (return perr)) (do))
+    (if (not (call has_flag h (call flag_utf8))) (do (return (const u32 0))) (do))
+    (if prsv1 (do (return (const u32 0))) (do))
+    (let msgop (cast wrap u32 (call sg h (call s_msg_op))))
+    (let msgact (ne (call sg h (call s_msg_active)) (const u64 0)))
+    (let is_text (const bool false))
+    (if (eq pop (call op_text)) (do
+      (if msgact (do (return (const u32 0))) (do))
+      (set is_text (const bool true)))
+      (do))
+    (if (eq pop (call op_continuation)) (do
+      (if (and msgact (eq msgop (call op_text))) (do (set is_text (const bool true))) (do)))
+      (do))
+    (if (not is_text) (do (return (const u32 0))) (do))
+    (let avail (const u64 0))
+    (if (gt total ppoff) (do (set avail (sub total ppoff))) (do))
+    (if (eq avail (const u64 0)) (do (return (const u32 0))) (do))
+    (if (gt avail pplen) (do (set avail pplen)) (do))
+    (if (eq (call sg h (call s_pv_active)) (const u64 0))
+      (do
+        (let st0 (call load_u8_state h))
+        (let need0 (get st0 need))
+        (let lo0 (get st0 lo))
+        (let hi0 (get st0 hi))
+        (let ok0 (get st0 ok))
+        (drop st0)
+        (call ss h (call s_pv_need) (cast wrap u64 need0))
+        (call ss h (call s_pv_lo) (cast wrap u64 lo0))
+        (call ss h (call s_pv_hi) (cast wrap u64 hi0))
+        (call ssb h (call s_pv_ok) ok0)
+        (call ss64 h (call s_pv_validated) (const u64 0))
+        (call ss h (call s_pv_active) (const u64 1)))
+      (do))
+    (let done (call sg64 h (call s_pv_validated)))
+    (if (gt avail done) (do
+      (let dlen (sub avail done))
+      (let chunk "")
+      (if pmasked (do
+        (set chunk (call mask_copy_phase data (add ppoff done) dlen pmk (cast wrap u32 (band done (const u64 3))))))
+        (do
+          (set chunk (str.slice data (add ppoff done) dlen))))
+      (let stp (call pv_load h))
+      (let r (call feed_bytes chunk (const u64 0) dlen stp))
+      (let rok (get r ok))
+      (call pv_store h r)
+      (call ss64 h (call s_pv_validated) avail)
+      (if (not rok) (do (return (call err_invalid_utf8))) (do)))
+      (do))
+    (return (const u32 0)))
+
+  ;; ------------------------------------------------------------------
+  ;; Public receive pump
+  ;; ------------------------------------------------------------------
+  (fn ws_recv
+    (params (h i64) (buf string) (off u64) (len u64))
+    (ret u64)
+    (effects alloc)
+    (let st (call ws_conn_state h))
+    (if (or (eq st (call st_closed)) (eq st (call st_failed)))
+      (do (return (const u64 0)))
+      (do))
+    (let n (str.len buf))
+    (let start off)
+    (if (gt start n) (do (set start n)) (do))
+    (let avail (sub n start))
+    (let take (if (gt len avail) avail len))
+    (let chunk (str.slice buf start take))
+    (let pid (call sgi h (call s_pend)))
+    (let data chunk)
+    (if (ne pid (const i64 0)) (do
+      (let prev (str.pinned pid))
+      (str.unpin pid)
+      (call ssi h (call s_pend) (const i64 0))
+      (if (gt (str.len prev) (const u64 0)) (do
+        (set data (str.concat prev chunk)))
+        (do)))
+      (do))
+    (let total (str.len data))
+    (let pos (const u64 0))
+    (let cont (const bool true))
+    (let role (cast wrap u32 (call sg h (call s_role))))
+    (let allow_rsv1 (ne (call sg h (call s_def_on)) (const u64 0)))
+    (let allow_nm (call has_flag h (call flag_non_min)))
+    (let maxf (call sg64 h (call s_maxf)))
+    (while (and cont (lt pos total)) (do
+      (let fr (call parse_frame data pos total role allow_rsv1 allow_nm maxf))
+      (let fst (get fr status))
+      (let ferr (get fr err))
+      (let ffin (get fr fin))
+      (let frsv1 (get fr rsv1))
+      (let fop (get fr opcode))
+      (let fmasked (get fr masked))
+      (let fmk (get fr mask_key))
+      (let fpoff (get fr payload_off))
+      (let fplen (get fr payload_len))
+      (let fnext (get fr next_off))
+      (drop fr)
+      (if (eq fst (call fp_need_more)) (do
+        (let perr (call pv_probe h data pos total role allow_rsv1 allow_nm maxf))
+        (if (ne perr (const u32 0))
+          (do (call conn_fail h perr))
+          (do))
+        (set cont (const bool false)))
+        (do
+          (if (eq fst (call fp_error)) (do
+            (call conn_fail h ferr)
+            (call pv_reset h)
+            (set cont (const bool false)))
+            (do
+              (set pos fnext)
+              (call pv_reset h)
+              (call process_frame h data fmasked fmk fpoff fplen ffin frsv1 fop)
+              (let nst (call ws_conn_state h))
+              (if (or (eq nst (call st_closed)) (eq nst (call st_failed))) (do
+                (set cont (const bool false)))
+                (do)))))))
+    )
+    (let nst2 (call ws_conn_state h))
+    (if (and (lt pos total) (or (eq nst2 (call st_open)) (eq nst2 (call st_close_sent)))) (do
+      (let tailstr (str.slice data pos (sub total pos)))
+      (call ssi h (call s_pend) (call pin_str tailstr)))
+      (do))
+    (return take))
+
+  (fn ws_conn_free
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (let pid (call sgi h (call s_pend)))
+    (if (ne pid (const i64 0)) (do (str.unpin pid)) (do))
+    (let mb (call sgi h (call s_msgbuf)))
+    (if (ne mb (const i64 0)) (do (bytes.free mb)) (do))
+    (let ob (call sgi h (call s_outbuf)))
+    (if (ne ob (const i64 0)) (do (bytes.free ob)) (do))
+    (let evh (call sgi h (call s_evh)))
+    (if (ne evh (const i64 0)) (do (vec.free_u32 evh)) (do))
+    (let dc (call sgi h (call s_out_ctx)))
+    (if (ne dc (const i64 0)) (do (call zlib_deflate_free dc)) (do))
+    (let ic (call sgi h (call s_in_ctx)))
+    (if (ne ic (const i64 0)) (do (call zlib_inflate_free ic)) (do))
+    (vec.free_u32 h)
+    (return (const unit)))
+)

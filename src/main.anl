@@ -1,0 +1,452 @@
+(anl 1
+  (module anwebsocket.main)
+
+  (import "io.anl" (only stdin_read_all))
+  (import "codec.anl" (only hex_encode hex_decode_or))
+  (import "model.anl"
+    (only ws_options ws_server_opts ws_client_opts ws_handshake ws_event
+          options_default server_opts_default client_opts_default))
+  (import "crypto.anl" (only accept_key key_valid))
+  (import "handshake.anl"
+    (only handshake_server handshake_server_opts handshake_client_request
+          handshake_client_parse_opts))
+  (import "utf8val.anl" (only valid))
+  (import "frame.anl"
+    (only parse_frame encode_frame parse_close_payload encode_close_payload))
+  (import "conn.anl"
+    (only ws_conn_new ws_conn_apply_handshake ws_conn_state ws_recv
+          ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
+          ws_send_pong ws_send_close ws_send_text_frag ws_send_binary_frag
+          ws_flush ws_conn_free))
+
+  (fn parse_u64
+    (params (s string))
+    (ret u64)
+    (effects)
+    (let n (str.len s))
+    (let i (const u64 0))
+    (let v (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i n)) (do
+      (let c (str.byte_at s i))
+      (if (and (ge c (const u8 48)) (le c (const u8 57)))
+        (do
+          (let d (cast wrap u64 (sub c (const u8 48))))
+          (set v (add (mul v (const u64 10)) d)))
+        (do (set ok (const bool false))))
+      (set i (add i (const u64 1)))))
+    (return v))
+
+  (fn has_prefix_key
+    (params (tok string) (key string))
+    (ret bool)
+    (effects)
+    (let kn (str.len key))
+    (if (le (str.len tok) kn) (do (return (const bool false))) (do))
+    (if (ne (str.byte_at tok kn) (const u8 61)) (do (return (const bool false))) (do))
+    (let i (const u64 0))
+    (let ok (const bool true))
+    (while (and ok (lt i kn)) (do
+      (if (ne (str.byte_at tok i) (str.byte_at key i))
+        (do (set ok (const bool false)))
+        (do))
+      (set i (add i (const u64 1)))))
+    (return ok))
+
+  (fn find_opt
+    (params (line string) (key string))
+    (ret string)
+    (effects alloc)
+    (let n (str.len line))
+    (let pos (const u64 0))
+    (let found "")
+    (let done (const bool false))
+    (while (and (not done) (lt pos n)) (do
+      (while (and (lt pos n) (eq (str.byte_at line pos) (const u8 32))) (do
+        (set pos (add pos (const u64 1)))))
+      (if (ge pos n) (do (set done (const bool true)))
+        (do
+          (let start pos)
+          (while (and (lt pos n) (ne (str.byte_at line pos) (const u8 32))) (do
+            (set pos (add pos (const u64 1)))))
+          (let tok (str.slice line start (sub pos start)))
+          (if (call has_prefix_key tok key) (do
+            (let kn (str.len key))
+            (set found (str.slice tok (add kn (const u64 1)) (sub (str.len tok) (add kn (const u64 1)))))
+            (set done (const bool true)))
+            (do))))))
+    (return found))
+
+  (fn parse_bool_opt
+    (params (line string) (key string) (fallback bool))
+    (ret bool)
+    (effects alloc)
+    (let v (call find_opt line key))
+    (if (eq (str.len v) (const u64 0)) (do (return fallback)) (do))
+    (return (or (str.eq v "1") (str.eq v "true"))))
+
+  (fn parse_u64_opt
+    (params (line string) (key string) (fallback u64))
+    (ret u64)
+    (effects alloc)
+    (let v (call find_opt line key))
+    (if (eq (str.len v) (const u64 0)) (do (return fallback)) (do))
+    (return (call parse_u64 v)))
+
+  (fn parse_u32_opt
+    (params (line string) (key string) (fallback u32))
+    (ret u32)
+    (effects alloc)
+    (let v (call find_opt line key))
+    (if (eq (str.len v) (const u64 0)) (do (return fallback)) (do))
+    (return (cast wrap u32 (call parse_u64 v))))
+
+  (fn unhex_or
+    (params (hex string))
+    (ret string)
+    (effects alloc)
+    (if (eq (str.len hex) (const u64 0)) (do (return "")) (do))
+    (return (call hex_decode_or hex "\u{0001}")))
+
+  (fn cmd_token
+    (params (line string) (index u64))
+    (ret string)
+    (effects alloc)
+    (let n (str.len line))
+    (let pos (const u64 0))
+    (let idx (const u64 0))
+    (let res "")
+    (let done (const bool false))
+    (while (and (not done) (lt pos n)) (do
+      (while (and (lt pos n) (eq (str.byte_at line pos) (const u8 32))) (do
+        (set pos (add pos (const u64 1)))))
+      (if (lt pos n) (do
+        (let start pos)
+        (while (and (lt pos n) (ne (str.byte_at line pos) (const u8 32))) (do
+          (set pos (add pos (const u64 1)))))
+        (if (eq idx index) (do
+          (set res (str.slice line start (sub pos start)))
+          (set done (const bool true)))
+          (do)))
+        (do))
+      (set idx (add idx (const u64 1)))))
+    (return res))
+
+  (fn print_hs
+    (params (tag string) (r ws_handshake))
+    (ret unit)
+    (effects io alloc)
+    (print tag)
+    (print " ok=") (print (get r ok))
+    (print " err=") (print (get r err))
+    (print " status=") (print (get r http_status))
+    (print " deflate=") (print (get r deflate))
+    (print " snc=") (print (get r server_no_context_takeover))
+    (print " cnc=") (print (get r client_no_context_takeover))
+    (print " swb=") (print (get r server_max_window_bits))
+    (print " cwb=") (print (get r client_max_window_bits))
+    (print " accept=") (print (get r accept))
+    (print " proto=") (print (call hex_encode (get r protocol)))
+    (print " ext=") (print (call hex_encode (get r extensions)))
+    (print " resp=") (print (call hex_encode (get r response)))
+    (println "")
+    (drop r)
+    (return (const unit)))
+
+  (fn print_event
+    (params (e ws_event))
+    (ret unit)
+    (effects io alloc)
+    (print "EV ")
+    (print (get e kind))
+    (print " ") (print (get e opcode))
+    (print " ") (print (get e code))
+    (print " ") (print (get e flags))
+    (print " ") (print (call hex_encode (get e payload)))
+    (print " ") (print (call hex_encode (get e reason)))
+    (println "")
+    (drop e)
+    (return (const unit)))
+
+  (fn dump_events
+    (params (h i64))
+    (ret unit)
+    (effects io alloc)
+    (while (call ws_has_event h) (do
+      (call print_event (call ws_next_event h))))
+    (println "END")
+    (return (const unit)))
+
+  (fn reg_get
+    (params (regs i64) (slot u64))
+    (ret i64)
+    (effects alloc)
+    (let idx (mul slot (const u64 2)))
+    (let lo (cast wrap u64 (vec.get_u32 regs idx (const u32 0))))
+    (let hi (cast wrap u64 (vec.get_u32 regs (add idx (const u64 1)) (const u32 0))))
+    (return (cast wrap i64 (bor lo (shl hi (const u64 32))))))
+
+  (fn reg_set
+    (params (regs i64) (slot u64) (v i64))
+    (ret unit)
+    (effects alloc)
+    (let idx (mul slot (const u64 2)))
+    (let uv (cast wrap u64 v))
+    (let a (vec.set_u32 regs idx (cast wrap u32 (band uv (const u64 4294967295)))))
+    (let b (vec.set_u32 regs (add idx (const u64 1)) (cast wrap u32 (shr uv (const u64 32)))))
+    (return (const unit)))
+
+  (fn make_conn_opts
+    (params (line string))
+    (ret ws_options)
+    (effects alloc)
+    (let maxf (call parse_u64_opt line "max_frame" (const u64 0)))
+    (let maxm (call parse_u64_opt line "max_message" (const u64 0)))
+    (let nonmin (call parse_bool_opt line "nonminimal" (const bool false)))
+    (let apong (call parse_bool_opt line "auto_pong" (const bool true)))
+    (let aclose (call parse_bool_opt line "auto_close" (const bool true)))
+    (let defon (call parse_bool_opt line "deflate" (const bool false)))
+    (let cnc (call parse_bool_opt line "cnc" (const bool false)))
+    (let snc (call parse_bool_opt line "snc" (const bool false)))
+    (let cwb (call parse_u32_opt line "cwb" (const u32 15)))
+    (let swb (call parse_u32_opt line "swb" (const u32 15)))
+    (let frag (call parse_u64_opt line "frag" (const u64 0)))
+    (let seed (call parse_u32_opt line "seed" (const u32 0)))
+    (let vutf8 (call parse_bool_opt line "utf8" (const bool true)))
+    (return (make ws_options
+      (field max_frame maxf) (field max_message maxm)
+      (field allow_non_minimal nonmin) (field auto_pong apong)
+      (field auto_close_reply aclose) (field permessage_deflate defon)
+      (field client_no_context_takeover cnc)
+      (field server_no_context_takeover snc)
+      (field client_max_window_bits cwb)
+      (field server_max_window_bits swb)
+      (field auto_fragment_size frag) (field mask_seed seed)
+      (field validate_utf8 vutf8))))
+
+  (fn cmd_accept
+    (params (line string))
+    (ret unit)
+    (effects io alloc)
+    (let k (call cmd_token line (const u64 1)))
+    (println (call accept_key k))
+    (return (const unit)))
+
+  (fn cmd_utf8
+    (params (line string))
+    (ret unit)
+    (effects io alloc)
+    (let hx (call cmd_token line (const u64 1)))
+    (let bytes (call unhex_or hx))
+    (println (call valid bytes))
+    (return (const unit)))
+
+  (fn cmd_hs_server
+    (params (line string))
+    (ret unit)
+    (effects io alloc)
+    (let hx (call cmd_token line (const u64 1)))
+    (let req (call unhex_or hx))
+    (let opts (make ws_server_opts
+      (field subprotocol (call unhex_or (call find_opt line "subproto")))
+      (field enable_deflate (call parse_bool_opt line "deflate" (const bool false)))
+      (field no_context_takeover (call parse_bool_opt line "noctx" (const bool true)))
+      (field server_max_window_bits (call parse_u32_opt line "swb" (const u32 15)))
+      (field client_max_window_bits (call parse_u32_opt line "cwb" (const u32 15)))
+      (field max_header_bytes (call parse_u64_opt line "max_header" (const u64 65536)))))
+    (call print_hs "HS" (call handshake_server_opts req opts))
+    (return (const unit)))
+
+  (fn cmd_hs_req
+    (params (line string))
+    (ret unit)
+    (effects io alloc)
+    (let key (call find_opt line "key"))
+    (let opts (make ws_client_opts
+      (field host (call unhex_or (call find_opt line "host")))
+      (field target (call unhex_or (call find_opt line "target")))
+      (field origin (call unhex_or (call find_opt line "origin")))
+      (field subprotocols (call unhex_or (call find_opt line "protocols")))
+      (field offer_deflate (call parse_bool_opt line "deflate" (const bool false)))
+      (field client_no_context_takeover (call parse_bool_opt line "cnc" (const bool true)))
+      (field server_no_context_takeover (call parse_bool_opt line "snc" (const bool true)))
+      (field client_max_window_bits (call parse_u32_opt line "cwb" (const u32 15)))
+      (field server_max_window_bits (call parse_u32_opt line "swb" (const u32 15)))))
+    (call print_hs "REQ" (call handshake_client_request key opts))
+    (return (const unit)))
+
+  (fn cmd_hs_resp
+    (params (line string))
+    (ret unit)
+    (effects io alloc)
+    (let key (call find_opt line "key"))
+    (let resp (call unhex_or (call find_opt line "resp")))
+    (let opts (make ws_client_opts
+      (field host "localhost")
+      (field target "/")
+      (field origin "")
+      (field subprotocols (call unhex_or (call find_opt line "protocols")))
+      (field offer_deflate (call parse_bool_opt line "deflate" (const bool false)))
+      (field client_no_context_takeover (call parse_bool_opt line "cnc" (const bool true)))
+      (field server_no_context_takeover (call parse_bool_opt line "snc" (const bool true)))
+      (field client_max_window_bits (call parse_u32_opt line "cwb" (const u32 15)))
+      (field server_max_window_bits (call parse_u32_opt line "swb" (const u32 15)))))
+    (call print_hs "HSR" (call handshake_client_parse_opts resp key opts))
+    (return (const unit)))
+
+  (fn cmd_open
+    (params (regs i64) (line string))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let role (call parse_u64 (call cmd_token line (const u64 2))))
+    (let opts (call make_conn_opts line))
+    (let h (call ws_conn_new (cast wrap u32 role) opts))
+    (let old (call reg_get regs slot))
+    (if (ne old (const i64 0)) (do (call ws_conn_free old)) (do))
+    (call reg_set regs slot h)
+    (println "OK")
+    (return (const unit)))
+
+  (fn cmd_free
+    (params (regs i64) (line string))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let old (call reg_get regs slot))
+    (if (ne old (const i64 0)) (do (call ws_conn_free old) (call reg_set regs slot (const i64 0))) (do))
+    (println "OK")
+    (return (const unit)))
+
+  (fn cmd_recv
+    (params (regs i64) (line string))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let data (call unhex_or (call cmd_token line (const u64 2))))
+    (let h (call reg_get regs slot))
+    (if (ne h (const i64 0)) (do
+      (let got (call ws_recv h data (const u64 0) (str.len data)))
+      (print "RECV ") (println got))
+      (do (println "RECV 0")))
+    (return (const unit)))
+
+  (fn cmd_events
+    (params (regs i64) (line string))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let h (call reg_get regs slot))
+    (if (ne h (const i64 0)) (do (call dump_events h)) (do (println "END")))
+    (return (const unit)))
+
+  (fn cmd_state
+    (params (regs i64) (line string))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let h (call reg_get regs slot))
+    (print "STATE ")
+    (println (if (ne h (const i64 0)) (call ws_conn_state h) (const u32 99)))
+    (return (const unit)))
+
+  (fn cmd_flush
+    (params (regs i64) (line string))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let h (call reg_get regs slot))
+    (print "OUT ")
+    (println (call hex_encode (if (ne h (const i64 0)) (call ws_flush h) "")))
+    (return (const unit)))
+
+  ;; mode: 1 text, 2 binary, 3 text-frag, 4 ping, 5 pong, 6 close
+  (fn cmd_send
+    (params (regs i64) (line string) (mode u32))
+    (ret unit)
+    (effects io alloc)
+    (let slot (call parse_u64 (call cmd_token line (const u64 1))))
+    (let h (call reg_get regs slot))
+    (let frame "")
+    (if (eq mode (const u32 1)) (do
+      (let data (call unhex_or (call cmd_token line (const u64 2))))
+      (set frame (call ws_send_text h data)))
+      (do))
+    (if (eq mode (const u32 2)) (do
+      (let data2 (call unhex_or (call cmd_token line (const u64 2))))
+      (set frame (call ws_send_binary h data2)))
+      (do))
+    (if (eq mode (const u32 3)) (do
+      (let data3 (call unhex_or (call cmd_token line (const u64 2))))
+      (let chunk3 (call parse_u64 (call cmd_token line (const u64 3))))
+      (set frame (call ws_send_text_frag h data3 chunk3)))
+      (do))
+    (if (eq mode (const u32 4)) (do
+      (let data4 (call unhex_or (call cmd_token line (const u64 2))))
+      (set frame (call ws_send_ping h data4)))
+      (do))
+    (if (eq mode (const u32 5)) (do
+      (let data5 (call unhex_or (call cmd_token line (const u64 2))))
+      (set frame (call ws_send_pong h data5)))
+      (do))
+    (if (eq mode (const u32 6)) (do
+      (let code6 (call parse_u32_opt line "code" (const u32 0)))
+      (let reason6 (call unhex_or (call find_opt line "reason")))
+      (set frame (call ws_send_close h code6 reason6)))
+      (do))
+    (print "FRAME ") (println (call hex_encode frame))
+    (return (const unit)))
+
+  (fn dispatch
+    (params (regs i64) (line string) (cmd string))
+    (ret unit)
+    (effects io alloc)
+    (if (str.eq cmd "accept") (do (call cmd_accept line)) (do))
+    (if (str.eq cmd "utf8") (do (call cmd_utf8 line)) (do))
+    (if (str.eq cmd "hs-server") (do (call cmd_hs_server line)) (do))
+    (if (str.eq cmd "hs-req") (do (call cmd_hs_req line)) (do))
+    (if (str.eq cmd "hs-resp") (do (call cmd_hs_resp line)) (do))
+    (if (str.eq cmd "open") (do (call cmd_open regs line)) (do))
+    (if (str.eq cmd "free") (do (call cmd_free regs line)) (do))
+    (if (str.eq cmd "recv") (do (call cmd_recv regs line)) (do))
+    (if (str.eq cmd "events") (do (call cmd_events regs line)) (do))
+    (if (str.eq cmd "state") (do (call cmd_state regs line)) (do))
+    (if (str.eq cmd "flush") (do (call cmd_flush regs line)) (do))
+    (if (str.eq cmd "send-text") (do (call cmd_send regs line (const u32 1))) (do))
+    (if (str.eq cmd "send-binary") (do (call cmd_send regs line (const u32 2))) (do))
+    (if (str.eq cmd "send-text-frag") (do (call cmd_send regs line (const u32 3))) (do))
+    (if (str.eq cmd "send-ping") (do (call cmd_send regs line (const u32 4))) (do))
+    (if (str.eq cmd "send-pong") (do (call cmd_send regs line (const u32 5))) (do))
+    (if (str.eq cmd "send-close") (do (call cmd_send regs line (const u32 6))) (do))
+    (return (const unit)))
+
+  (fn main
+    (params)
+    (ret u32)
+    (effects io alloc)
+    (let input (call stdin_read_all))
+    (let n (str.len input))
+    (let pos (const u64 0))
+    (let regs (vec.new_u32 (const u64 8)))
+    (let ri (const u64 0))
+    (while (lt ri (const u64 4)) (do
+      (let rp (vec.push_u32 regs (const u32 0)))
+      (set ri (add ri (const u64 1)))))
+    (while (lt pos n) (do
+      (let nl (str.find input "\n" pos))
+      (let stop (if (eq nl (const u64 18446744073709551615)) n nl))
+      (let rawline (str.slice input pos (sub stop pos)))
+      (let llen (str.len rawline))
+      (if (and (gt llen (const u64 0)) (eq (str.byte_at rawline (sub llen (const u64 1))) (const u8 13)))
+        (do (set rawline (str.slice rawline (const u64 0) (sub llen (const u64 1)))))
+        (do))
+      (set pos (if (eq nl (const u64 18446744073709551615)) n (add nl (const u64 1))))
+      (let cmd (call cmd_token rawline (const u64 0)))
+      (if (gt (str.len cmd) (const u64 0)) (do (call dispatch regs rawline cmd)) (do))))
+    (let s0 (call reg_get regs (const u64 0)))
+    (let s1 (call reg_get regs (const u64 1)))
+    (if (ne s0 (const i64 0)) (do (call ws_conn_free s0)) (do))
+    (if (ne s1 (const i64 0)) (do (call ws_conn_free s1)) (do))
+    (vec.free_u32 regs)
+    (return (const u32 0)))
+)
