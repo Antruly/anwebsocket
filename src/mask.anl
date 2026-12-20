@@ -1,7 +1,7 @@
 (anl 1
   (module anwebsocket.mask)
 
-  (import "bit.anl" (only bswap_u32 bswap_u64))
+  (import "bit.anl" (only bswap_u32 bswap_u64 rotr_u32))
 
   ;; RFC 6455 section 5.3 masking.
   ;;
@@ -23,14 +23,11 @@
                            (band k3 (const u32 255)))))))
 
   (fn key_from_header
+    (inline)
     (params (s string) (off u64))
     (ret u32)
     (effects)
-    (let b0 (cast wrap u32 (str.byte_at s off)))
-    (let b1 (cast wrap u32 (str.byte_at s (add off (const u64 1)))))
-    (let b2 (cast wrap u32 (str.byte_at s (add off (const u64 2)))))
-    (let b3 (cast wrap u32 (str.byte_at s (add off (const u64 3)))))
-    (return (call key_from_bytes b0 b1 b2 b3)))
+    (return (call bswap_u32 (str.load_u32_le s off))))
 
   (fn key_byte
     (params (mk u32) (idx u32))
@@ -73,6 +70,80 @@
     (set ok (bytes.append_u8 h (cast wrap u32 (band (shr v (const u64 56)) (const u64 255)))))
     (return (const unit)))
 
+  ;; ------------------------------------------------------------------
+  ;; In-place masking over mutable `bytes` handles (primitive v3).
+  ;; ------------------------------------------------------------------
+
+  ;; Allocate an 8-byte scratch handle used to hold a 4-byte masking pattern
+  ;; (bytes.store_u64_le requires 8 writable bytes; bytes.as_string views the
+  ;; first four without allocating).  Reuse this handle per connection or
+  ;; per benchmark instead of allocating on every frame.
+  (fn pat_handle_new
+    (params)
+    (ret i64)
+    (effects alloc)
+    (let h (bytes.new (const u64 8)))
+    (let ok (bytes.append_str h "________"))
+    (return h))
+
+  ;; Store the key pattern rotated by `phase & 3` into `pat_h` and return a
+  ;; zero-copy 4-byte string view over it.  The view is valid until the next
+  ;; modification of `pat_h`.
+  (fn mask_pattern_set
+    (inline)
+    (params (pat_h i64) (mk u32) (phase u32))
+    (ret string)
+    (effects alloc)
+    (let b (call bswap_u32 mk))
+    (let r (call rotr_u32 b (shl (band phase (const u32 3)) (const u32 3))))
+    (let v (bor (cast wrap u64 r) (shl (cast wrap u64 r) (const u64 32))))
+    (let ok (bytes.store_u64_le pat_h (const u64 0) v))
+    (return (bytes.as_string pat_h (const u64 0) (const u64 4))))
+
+  ;; XOR [off, off+len) in place with a prepared 4-byte pattern string.
+  (fn mask_inplace_pat
+    (inline)
+    (params (h i64) (off u64) (len u64) (pat string))
+    (ret bool)
+    (effects alloc)
+    (return (bytes.xor_pattern h off len pat)))
+
+  ;; In-place masking with a key in wire order and a starting byte phase.
+  ;; A zero key is the identity and is skipped without touching the buffer.
+  (fn mask_inplace
+    (inline)
+    (params (h i64) (off u64) (len u64) (mk u32) (phase u32) (pat_h i64))
+    (ret bool)
+    (effects alloc)
+    (if (or (eq len (const u64 0)) (eq mk (const u32 0)))
+      (do (return (const bool true)))
+      (do))
+    (let pat (call mask_pattern_set pat_h mk phase))
+    (return (bytes.xor_pattern h off len pat)))
+
+  ;; Mask/unmask copy using a caller-supplied pattern scratch handle.  Writes
+  ;; directly into a bytes builder (one memcpy + in-place SIMD XOR) and
+  ;; transfers ownership with take_string (no second copy).
+  (fn mask_copy_pat
+    (params (data string) (off u64) (len u64) (mk u32) (phase u32) (pat_h i64))
+    (ret string)
+    (effects alloc)
+    (if (eq len (const u64 0)) (do (return "")) (do))
+    (let n (str.len data))
+    (if (ge off n) (do (return "")) (do))
+    (let stop (add off len))
+    (if (gt stop n) (do (set stop n)) (do))
+    (let take (sub stop off))
+    (if (eq take (const u64 0)) (do (return "")) (do))
+    (if (eq mk (const u32 0)) (do (return (str.slice data off take))) (do))
+    (let h (bytes.new (add take (const u64 8))))
+    (let ok (bytes.append_range h data off (add off take)))
+    (let pat (call mask_pattern_set pat_h mk phase))
+    (let ok2 (bytes.xor_pattern h (const u64 0) take pat))
+    (let out (bytes.take_string h))
+    (bytes.free h)
+    (return out))
+
   (fn mask_byte_at
     (params (mk u32) (phase u32))
     (ret u32)
@@ -86,37 +157,9 @@
     (params (data string) (off u64) (len u64) (mk u32) (p0 u32))
     (ret string)
     (effects alloc)
-    (if (eq len (const u64 0)) (do (return "")) (do))
-    (let n (str.len data))
-    (let stop (add off len))
-    (if (gt stop n) (do (set stop n)) (do))
-    (let take (sub stop off))
-    (if (eq mk (const u32 0)) (do
-      (return (str.slice data off take)))
-      (do))
-    ;; u32 vector path: load 4 payload bytes, XOR with the rotated key word,
-    ;; append 4 u32 byte elements per batch, then convert with the runtime's
-    ;; SIMD truncating vec->string helper.
-    (let v (vec.new_u32 (add take (const u64 8))))
-    (let i (const u64 0))
-    (let ph (band p0 (const u32 3)))
-    (let m32 (call mask_word32 mk ph))
-    (while (le (add i (const u64 4)) take) (do
-      (let x (str.load_u32_le data (add off i)))
-      (let y (bxor x m32))
-      (let ok (vec.append_u32_4 v (band y (const u32 255))
-                                     (band (shr y (const u32 8)) (const u32 255))
-                                     (band (shr y (const u32 16)) (const u32 255))
-                                     (band (shr y (const u32 24)) (const u32 255))))
-      (set i (add i (const u64 4)))))
-    (let p64 (cast wrap u64 ph))
-    (while (lt i take) (do
-      (let b (cast wrap u32 (str.byte_at data (add off i))))
-      (let kb (call mask_byte_at mk (cast wrap u32 (band (add i p64) (const u64 3)))))
-      (let ok2 (vec.push_u32 v (bxor b kb)))
-      (set i (add i (const u64 1)))))
-    (let out (vec.slice_to_string_u32 v (const u64 0) take))
-    (vec.free_u32 v)
+    (let ph (call pat_handle_new))
+    (let out (call mask_copy_pat data off len mk p0 ph))
+    (bytes.free ph)
     (return out))
 
   (fn mask_copy
