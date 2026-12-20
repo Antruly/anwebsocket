@@ -1,0 +1,338 @@
+(anl 1
+  (module anwebsocket.bench)
+
+  (import "time.anl" (only monotonic_ns))
+  (import "../../src/model.anl"
+    (only op_text op_continuation err_none))
+  (import "../../src/frame.anl"
+    (only fp_ok parse_frame encode_frame))
+  (import "../../src/mask.anl" (only mask_copy))
+  (import "../../src/utf8val.anl" (only valid))
+  (import "../../src/deflate.anl"
+    (only zlib_deflate_new zlib_deflate_free zlib_inflate_new zlib_inflate_free
+          compress_message decompress_message))
+
+  (fn make_bytes
+    (params (n u64) (ascii bool) (seed u64))
+    (ret string)
+    (effects io alloc)
+    (let h (bytes.new (add n (const u64 8))))
+    (let i (const u64 0))
+    (let ok (const bool true))
+    (while (lt i n) (do
+      (let v (band (add (mul i (const u64 37)) (add seed (const u64 11))) (const u64 255)))
+      (if ascii (do (set v (add (const u64 32) (band v (const u64 63))))) (do))
+      (set ok (bytes.append_u8 h (cast wrap u32 v)))
+      (set i (add i (const u64 1)))))
+    (let out (bytes.take_string h))
+    (bytes.free h)
+    (return out))
+
+  (fn print_entry
+    (params (idx u64) (iters u64) (ns u64))
+    (ret unit)
+    (effects io)
+    (print "entry ") (print idx)
+    (print " iters ") (print iters)
+    (print " ns ") (print ns)
+    (println "")
+    (return (const unit)))
+
+  ;; 0/1: mask or unmask copy, 1 KiB / 64 KiB.
+  (fn bench_mask
+    (params (payload string) (mk u32) (iters u64))
+    (ret u64)
+    (effects io alloc)
+    (let n (str.len payload))
+    (let w (add (call div_floor_small iters) (const u64 1)))
+    (let chk (const u64 0))
+    (while (gt w (const u64 0)) (do
+      (let s (call mask_copy payload (const u64 0) n mk))
+      (set chk (bxor chk (cast wrap u64 (str.byte_at s (const u64 0)))))
+      (set w (sub w (const u64 1)))))
+    (let t0 (time.monotonic_ns))
+    (let i (const u64 0))
+    (while (lt i iters) (do
+      (let s2 (call mask_copy payload (const u64 0) n mk))
+      (set chk (bxor chk (cast wrap u64 (str.byte_at s2 (sub n (const u64 1))))))
+      (set i (add i (const u64 1)))))
+    (let t1 (time.monotonic_ns))
+    (if (eq chk (const u64 999999999999)) (do (println "deadbeef")) (do))
+    (return (sub t1 t0)))
+
+  (fn div_floor_small
+    (params (x u64))
+    (ret u64)
+    (effects)
+    (return (shr x (const u64 3))))
+
+  ;; 2: parse a buffer of 64 mixed small frames, `outer` times.  `ring`
+  ;; contains `copies` distinct blocks of `flen` bytes each so the outer loop
+  ;; cannot be hoisted as loop-invariant by the optimizer.
+  (fn bench_parse
+    (params (ring string) (flen u64) (copies u64) (outer u64))
+    (ret u64)
+    (effects io alloc)
+    (let chk (const u64 0))
+    (let w (const u64 0))
+    (while (lt w (const u64 200)) (do
+      (let off (mul (band w (sub copies (const u64 1))) flen))
+      (let pos (add off (const u64 0)))
+      (let end (add off flen))
+      (while (lt pos end) (do
+        (let fr (call parse_frame ring pos end (const u32 0) (const bool false) (const bool false) (const u64 0)))
+        (set chk (bxor chk (get fr payload_len)))
+        (set pos (get fr next_off))
+        (drop fr)))
+      (set w (add w (const u64 1)))))
+    (let t0 (time.monotonic_ns))
+    (let o (const u64 0))
+    (while (lt o outer) (do
+      (let off2 (mul (band o (sub copies (const u64 1))) flen))
+      (let pos2 (add off2 (const u64 0)))
+      (let end2 (add off2 flen))
+      (while (lt pos2 end2) (do
+        (let fr2 (call parse_frame ring pos2 end2 (const u32 0) (const bool false) (const bool false) (const u64 0)))
+        (set chk (bxor chk (get fr2 payload_len)))
+        (set pos2 (get fr2 next_off))
+        (drop fr2)))
+      (set o (add o (const u64 1)))))
+    (let t1 (time.monotonic_ns))
+    (if (eq chk (const u64 999999999999)) (do (println "deadbeef")) (do))
+    (return (sub t1 t0)))
+
+  ;; 3/4: UTF-8 validation over a ring of distinct ASCII blocks.
+  (fn bench_utf8
+    (params (ring string) (block u64) (copies u64) (iters u64))
+    (ret u64)
+    (effects io alloc)
+    (let chk (const u64 0))
+    (let w (const u64 0))
+    (while (lt w (add (call div_floor_small iters) (const u64 1))) (do
+      (let off (mul (band w (sub copies (const u64 1))) block))
+      (let ok (call valid (str.slice ring off block)))
+      (if ok (do (set chk (add chk (const u64 1)))) (do))
+      (set w (add w (const u64 1)))))
+    (let t0 (time.monotonic_ns))
+    (let i (const u64 0))
+    (while (lt i iters) (do
+      (let off2 (mul (band i (sub copies (const u64 1))) block))
+      (let ok2 (call valid (str.slice ring off2 block)))
+      (if ok2 (do (set chk (add chk (const u64 1)))) (do))
+      (set i (add i (const u64 1)))))
+    (let t1 (time.monotonic_ns))
+    (if (eq chk (const u64 999999999999)) (do (println "deadbeef")) (do))
+    (return (sub t1 t0)))
+
+  ;; 5/6: protocol-layer echo: parse masked text -> unmask -> UTF-8 validate
+  ;; -> build unmasked text frame.
+  (fn bench_echo
+    (params (input string) (iters u64))
+    (ret u64)
+    (effects io alloc)
+    (let n (str.len input))
+    (let chk (const u64 0))
+    (let w (const u64 0))
+    (while (lt w (add (call div_floor_small iters) (const u64 1))) (do
+      (let fr (call parse_frame input (const u64 0) n (const u32 0) (const bool false) (const bool false) (const u64 0)))
+      (let mk (get fr mask_key))
+      (let poff (get fr payload_off))
+      (let plen (get fr payload_len))
+      (drop fr)
+      (let data (call mask_copy input poff plen mk))
+      (let ok (call valid data))
+      (let out (call encode_frame (call op_text) (const bool true) (const bool false) data (const bool false) (const u32 0)))
+      (set chk (bxor chk (add (str.len out) (if ok (const u64 1) (const u64 0)))))
+      (set w (add w (const u64 1)))))
+    (let t0 (time.monotonic_ns))
+    (let i (const u64 0))
+    (while (lt i iters) (do
+      (let fr2 (call parse_frame input (const u64 0) n (const u32 0) (const bool false) (const bool false) (const u64 0)))
+      (let mk2 (get fr2 mask_key))
+      (let poff2 (get fr2 payload_off))
+      (let plen2 (get fr2 payload_len))
+      (drop fr2)
+      (let data2 (call mask_copy input poff2 plen2 mk2))
+      (let ok2 (call valid data2))
+      (let out2 (call encode_frame (call op_text) (const bool true) (const bool false) data2 (const bool false) (const u32 0)))
+      (set chk (bxor chk (add (str.len out2) (if ok2 (const u64 1) (const u64 0)))))
+      (set i (add i (const u64 1)))))
+    (let t1 (time.monotonic_ns))
+    (if (eq chk (const u64 999999999999)) (do (println "deadbeef")) (do))
+    (return (sub t1 t0)))
+
+  ;; 7: reassemble a fragmented 64 KiB message (64 x 1 KiB masked frames).
+  (fn bench_frag
+    (params (frames string) (iters u64))
+    (ret u64)
+    (effects io alloc)
+    (let total (str.len frames))
+    (let chk (const u64 0))
+    (let w (const u64 0))
+    (while (lt w (const u64 30)) (do
+      (let pos (const u64 0))
+      (let acc (bytes.new (const u64 65536)))
+      (while (lt pos total) (do
+        (let fr (call parse_frame frames pos total (const u32 0) (const bool false) (const bool false) (const u64 0)))
+        (let mk (get fr mask_key))
+        (let poff (get fr payload_off))
+        (let plen (get fr payload_len))
+        (let nxt (get fr next_off))
+        (drop fr)
+        (let part (call mask_copy frames poff plen mk))
+        (let ok (bytes.append_str acc part))
+        (set pos nxt)))
+      (let out (bytes.take_string acc))
+      (bytes.free acc)
+      (set chk (bxor chk (str.len out)))
+      (set w (add w (const u64 1)))))
+    (let t0 (time.monotonic_ns))
+    (let i (const u64 0))
+    (while (lt i iters) (do
+      (let pos2 (const u64 0))
+      (let acc2 (bytes.new (const u64 65536)))
+      (while (lt pos2 total) (do
+        (let fr2 (call parse_frame frames pos2 total (const u32 0) (const bool false) (const bool false) (const u64 0)))
+        (let mk2 (get fr2 mask_key))
+        (let poff2 (get fr2 payload_off))
+        (let plen2 (get fr2 payload_len))
+        (let nxt2 (get fr2 next_off))
+        (drop fr2)
+        (let part2 (call mask_copy frames poff2 plen2 mk2))
+        (let ok2 (bytes.append_str acc2 part2))
+        (set pos2 nxt2)))
+      (let out2 (bytes.take_string acc2))
+      (bytes.free acc2)
+      (set chk (bxor chk (str.len out2)))
+      (set i (add i (const u64 1)))))
+    (let t1 (time.monotonic_ns))
+    (if (eq chk (const u64 999999999999)) (do (println "deadbeef")) (do))
+    (return (sub t1 t0)))
+
+  ;; 8: permessage-deflate shape: raw deflate + inflate of a 4 KiB message
+  ;; with persistent contexts (context takeover).
+  (fn bench_deflate
+    (params (payload string) (iters u64))
+    (ret u64)
+    (effects io alloc)
+    (let dc (call zlib_deflate_new (const u32 15) (const i32 -1)))
+    (let ic (call zlib_inflate_new (const u32 15)))
+    (let chk (const u64 0))
+    (let w (const u64 0))
+    (while (lt w (const u64 20)) (do
+      (let comp (call compress_message dc payload))
+      (let ir (call decompress_message ic comp (const u64 1048576)))
+      (let ok (get ir ok))
+      (let d (get ir data))
+      (drop ir)
+      (set chk (bxor chk (add (str.len d) (if ok (const u64 1) (const u64 0)))))
+      (set w (add w (const u64 1)))))
+    (let t0 (time.monotonic_ns))
+    (let i (const u64 0))
+    (while (lt i iters) (do
+      (let comp2 (call compress_message dc payload))
+      (let ir2 (call decompress_message ic comp2 (const u64 1048576)))
+      (let ok2 (get ir2 ok))
+      (let d2 (get ir2 data))
+      (drop ir2)
+      (set chk (bxor chk (add (str.len d2) (if ok2 (const u64 1) (const u64 0)))))
+      (set i (add i (const u64 1)))))
+    (let t1 (time.monotonic_ns))
+    (if (eq chk (const u64 999999999999)) (do (println "deadbeef")) (do))
+    (call zlib_deflate_free dc)
+    (call zlib_inflate_free ic)
+    (return (sub t1 t0)))
+
+  (fn main
+    (params)
+    (ret u32)
+    (effects io alloc)
+    (let mk (const u32 368451231))
+    ;; 0/1 masked copy
+    (let p1k (call make_bytes (const u64 1024) (const bool false) (const u64 3)))
+    (let ns0 (call bench_mask p1k mk (const u64 30000)))
+    (call print_entry (const u64 0) (const u64 30000) ns0)
+    (let p64k (call make_bytes (const u64 65536) (const bool false) (const u64 5)))
+    (let ns1 (call bench_mask p64k mk (const u64 500)))
+    (call print_entry (const u64 1) (const u64 500) ns1)
+
+    ;; 2 small frame parse ring (64 distinct blocks of 64 mixed frames)
+    (let frb (bytes.new (const u64 2048)))
+    (let fi (const u64 0))
+    (let ok (const bool true))
+    (while (lt fi (const u64 64)) (do
+      (let key (const u32 368451231))
+      (if (eq (band fi (const u64 1)) (const u64 0)) (do
+        (let f (call encode_frame (call op_text) (const bool true) (const bool false) "hello" (const bool true) key))
+        (set ok (bytes.append_str frb f)))
+        (do
+          (let f2 (call encode_frame (const u32 9) (const bool true) (const bool false) "p" (const bool true) key))
+          (set ok (bytes.append_str frb f2))))
+      (set fi (add fi (const u64 1)))))
+    (let frame1 (bytes.take_string frb))
+    (bytes.free frb)
+    (let flen (str.len frame1))
+    (let ringb (bytes.new (add (mul flen (const u64 64)) (const u64 8))))
+    (let rc (const u64 0))
+    (while (lt rc (const u64 64)) (do
+      (let rpok (bytes.append_str ringb frame1))
+      (set rc (add rc (const u64 1)))))
+    (let ring (bytes.take_string ringb))
+    (bytes.free ringb)
+    (let ns2 (call bench_parse ring flen (const u64 64) (const u64 8000)))
+    (call print_entry (const u64 2) (const u64 512000) ns2)
+
+    ;; 3/4 UTF-8 rings
+    (let r1 (bytes.new (const u64 33000)))
+    (let ri (const u64 0))
+    (while (lt ri (const u64 32)) (do
+      (let blk (call make_bytes (const u64 1024) (const bool true) ri))
+      (let bok (bytes.append_str r1 blk))
+      (set ri (add ri (const u64 1)))))
+    (let ring1 (bytes.take_string r1))
+    (bytes.free r1)
+    (let ns3 (call bench_utf8 ring1 (const u64 1024) (const u64 32) (const u64 80000)))
+    (call print_entry (const u64 3) (const u64 80000) ns3)
+    (let r64 (bytes.new (const u64 262200)))
+    (let rj (const u64 0))
+    (while (lt rj (const u64 4)) (do
+      (let blk2 (call make_bytes (const u64 65536) (const bool true) rj))
+      (let bok2 (bytes.append_str r64 blk2))
+      (set rj (add rj (const u64 1)))))
+    (let ring64 (bytes.take_string r64))
+    (bytes.free r64)
+    (let ns4 (call bench_utf8 ring64 (const u64 65536) (const u64 4) (const u64 1200)))
+    (call print_entry (const u64 4) (const u64 1200) ns4)
+
+    ;; 5/6 echo roundtrip
+    (let t1k (call make_bytes (const u64 1024) (const bool true) (const u64 2)))
+    (let frame1k (call encode_frame (call op_text) (const bool true) (const bool false) t1k (const bool true) mk))
+    (let ns5 (call bench_echo frame1k (const u64 3000)))
+    (call print_entry (const u64 5) (const u64 3000) ns5)
+    (let t64k (call make_bytes (const u64 65536) (const bool true) (const u64 2)))
+    (let frame64k (call encode_frame (call op_text) (const bool true) (const bool false) t64k (const bool true) mk))
+    (let ns6 (call bench_echo frame64k (const u64 160)))
+    (call print_entry (const u64 6) (const u64 160) ns6)
+
+    ;; 7 fragment reassembly 64 KiB (64 x 1 KiB)
+    (let part (call make_bytes (const u64 1024) (const bool true) (const u64 7)))
+    (let fhb (bytes.new (const u64 70000)))
+    (let fj (const u64 0))
+    (let okf (const bool true))
+    (while (lt fj (const u64 64)) (do
+      (let fin (eq (add fj (const u64 1)) (const u64 64)))
+      (let opf (if (eq fj (const u64 0)) (call op_text) (call op_continuation)))
+      (let ff (call encode_frame opf fin (const bool false) part (const bool true) mk))
+      (set okf (bytes.append_str fhb ff))
+      (set fj (add fj (const u64 1)))))
+    (let frags (bytes.take_string fhb))
+    (bytes.free fhb)
+    (let ns7 (call bench_frag frags (const u64 160)))
+    (call print_entry (const u64 7) (const u64 160) ns7)
+
+    ;; 8 permessage-deflate shape
+    (let d4k (call make_bytes (const u64 4096) (const bool true) (const u64 13)))
+    (let ns8 (call bench_deflate d4k (const u64 400)))
+    (call print_entry (const u64 8) (const u64 400) ns8)
+    (return (const u32 0)))
+)
