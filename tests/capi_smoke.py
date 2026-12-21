@@ -256,8 +256,16 @@ class Capi:
                 payload = ctypes.string_at(info.payload, info.payload_len)
             else:
                 assert not info.payload, "ctx payload ptr non-NULL for empty"
-            ip = self.lib.anws_ctx_info(ctx, ctypes.byref(info))
-            assert ip == 0 and info.opcode == info.opcode
+            info2 = FrameInfo()
+            ip = self.lib.anws_ctx_info(ctx, ctypes.byref(info2))
+            assert ip == 0
+            assert (info2.fin, info2.rsv1, info2.rsv2, info2.rsv3,
+                    info2.opcode, info2.masked, info2.header_len,
+                    info2.payload_len, info2.frame_len,
+                    info2.mask_key & 0xffffffff, info2.payload) == (
+                info.fin, info.rsv1, info.rsv2, info.rsv3, info.opcode,
+                info.masked, info.header_len, info.payload_len,
+                info.frame_len, info.mask_key & 0xffffffff, info.payload)
             rec = {
                 "fin": info.fin, "rsv1": info.rsv1, "rsv2": info.rsv2,
                 "rsv3": info.rsv3, "opcode": info.opcode,

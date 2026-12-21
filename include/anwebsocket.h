@@ -255,11 +255,12 @@ int64_t anws_utf8_validate_ex(const uint8_t *data, size_t len,
                               size_t *bad_offset);
 
 /*
- * Reusable UTF-8 validation context.  The context owns one scratch buffer
- * reused across calls; input bytes are copied into it before the SIMD
- * validator runs, so no allocation happens per call in steady state.  It uses
- * the same strict RFC 3629 semantics and return values as
- * anws_utf8_validate()/_ex(); the handle is single-threaded.
+ * Reusable UTF-8 validation context.  Validation is zero-copy over the
+ * caller buffer and uses the same strict SIMD ASCII fast path as
+ * anws_utf8_validate()/_ex(); the context owns no per-call buffers and does
+ * no allocation in steady state.  The caller buffer is never retained.  It
+ * uses the same strict RFC 3629 semantics and return values; the handle is
+ * single-threaded.
  */
 typedef int64_t anws_utf8_ctx;
 anws_utf8_ctx anws_utf8_ctx_new(void);
