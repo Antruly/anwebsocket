@@ -698,6 +698,22 @@
     (bytes.free ph)
     (return (const unit)))
 
+  (fn check_mask_edge_len
+    (params (h1 i64) (h2 i64) (o0 u64) (o16 u64) (pat string) (len u64))
+    (ret unit)
+    (effects alloc abort)
+    ;; gap0 path.
+    (let okb0 (bytes.xor_pattern h2 o0 len pat))
+    (let oka (call mask_inplace_pat_gap0 h1 o0 len pat))
+    (call assert_eq_bool oka (const bool true))
+    (call assert_eq_string (bytes.to_string h1) (bytes.to_string h2))
+    ;; gap16 path.
+    (let okb1 (bytes.xor_pattern h2 o16 len pat))
+    (let okb (call mask_inplace_pat_gap16 h1 o16 len pat))
+    (call assert_eq_bool okb (const bool true))
+    (call assert_eq_string (bytes.to_string h1) (bytes.to_string h2))
+    (return (const unit)))
+
   (fn test_mask_aligned
     (params)
     (ret unit)
@@ -762,6 +778,21 @@
     (call assert_eq_bool bad3 (const bool false))
     (let bad4 (call mask_inplace_pat h1 (const u64 0) (const u64 0) pat))
     (call assert_eq_bool bad4 (const bool true))
+    ;; bad2 above applied the mask to h1 only; restore h1 from h2 before the
+    ;; paired edge-length comparisons.
+    (let reset (bytes.copy_from_str h1 (const u64 0) (bytes.to_string h2)
+                  (const u64 0) n1))
+    ;; Short prefix/tail edge paths (u64 edge helper plus <8 residual) across
+    ;; gap0 and gap16 splits for lengths >= 64.
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 65))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 71))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 72))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 79))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 80))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 81))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 88))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 95))
+    (call check_mask_edge_len h1 h2 o0 o16 pat (const u64 96))
     (bytes.free big)
     (bytes.free h2)
     (bytes.free h1)

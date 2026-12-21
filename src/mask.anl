@@ -97,8 +97,54 @@
     (let b (call bswap_u32 mk))
     (let r (call rotr_u32 b (shl (band phase (const u32 3)) (const u32 3))))
     (let v (bor (cast wrap u64 r) (shl (cast wrap u64 r) (const u64 32))))
-    (let ok (bytes.store_u64_le pat_h (const u64 0) v))
-    (return (bytes.as_string pat_h (const u64 0) (const u64 4))))
+    (if (or (le pat_h (const i64 0)) (lt (bytes.len pat_h) (const u64 8))) (do
+      (let ok (bytes.store_u64_le pat_h (const u64 0) v))
+      (return (bytes.as_string pat_h (const u64 0) (const u64 4))))
+      (do))
+    (let ok2 (bytes.store_u64_le_unchecked pat_h (const u64 0) v))
+    (return (bytes.slice_to_string_unchecked pat_h (const u64 0) (const u64 4))))
+
+  ;; Build the 8-byte repeated little-endian masking word for a 4-byte
+  ;; pattern.  Used for the short edges around an aligned AVX2 middle span.
+  (fn mask_pat_word
+    (inline)
+    (params (pat string))
+    (ret u64)
+    (effects alloc)
+    (let lo (cast wrap u64 (str.load_u32_le_unchecked pat (const u64 0))))
+    (return (bor lo (shl lo (const u64 32)))))
+
+  ;; XOR a short, pattern-phase-0 span (< 32 bytes) with 8-byte unchecked
+  ;; load/store pairs plus at most a 7-byte scalar tail.  The 16-byte split
+  ;; edge is handled directly (two qwords) so the common gap16 prefix/tail does
+  ;; not pay the generic loop setup.  Replaces the helper's byte-at-a-time
+  ;; scalar loop on aligned-split edges.
+  (fn mask_xor_short
+    (inline)
+    (params (h i64) (off u64) (len u64) (pat string) (pat_w u64))
+    (ret unit)
+    (effects alloc)
+    (if (eq len (const u64 16)) (do
+      (let v0 (bytes.load_u64_le_unchecked h off))
+      (let ok0 (bytes.store_u64_le_unchecked h off (bxor v0 pat_w)))
+      (let o1 (add off (const u64 8)))
+      (let v1 (bytes.load_u64_le_unchecked h o1))
+      (let ok1 (bytes.store_u64_le_unchecked h o1 (bxor v1 pat_w)))
+      (return (const unit)))
+      (do))
+    (let i (const u64 0))
+    (let rem len)
+    (while (ge rem (const u64 8)) (do
+      (let o (add off i))
+      (let v (bytes.load_u64_le_unchecked h o))
+      (let ok (bytes.store_u64_le_unchecked h o (bxor v pat_w)))
+      (set i (add i (const u64 8)))
+      (set rem (sub rem (const u64 8)))))
+    (if (gt rem (const u64 0))
+      (do
+        (let okl (bytes.xor_pattern_unchecked h (add off i) rem pat)))
+      (do))
+    (return (const unit)))
 
   ;; Common in-place implementation.  The 32-byte AVX2 helper is fastest when
   ;; the destination is 32-byte aligned: malloc-backed bytes handles are only
@@ -137,12 +183,14 @@
         (do))
       (let taillen0 (sub len mainlen0))
       (if (gt taillen0 (const u64 0)) (do
-        (let okt0 (bytes.xor_pattern_unchecked h (add off mainlen0) taillen0 pat)))
+        (let pat_w0 (call mask_pat_word pat))
+        (call mask_xor_short h (add off mainlen0) taillen0 pat pat_w0))
         (do))
       (return (const bool true)))
       (do))
     (if (eq gap (const u64 16)) (do
-      (let okp16 (bytes.xor_pattern_unchecked h off (const u64 16) pat))
+      (let pat_w (call mask_pat_word pat))
+      (call mask_xor_short h off (const u64 16) pat pat_w)
       (let rest16 (sub len (const u64 16)))
       (let mainlen16 (band rest16 (const u64 18446744073709551584)))
       (let moff16 (add off (const u64 16)))
@@ -151,7 +199,7 @@
         (do))
       (let taillen16 (sub rest16 mainlen16))
       (if (gt taillen16 (const u64 0)) (do
-        (let okt16 (bytes.xor_pattern_unchecked h (add moff16 mainlen16) taillen16 pat)))
+        (call mask_xor_short h (add moff16 mainlen16) taillen16 pat pat_w))
         (do))
       (return (const bool true)))
       (do))
@@ -196,7 +244,8 @@
     (if (or (ne plen (const u64 4)) (lt len (const u64 64)))
       (do (return (bytes.xor_pattern_unchecked h off len pat)))
       (do))
-    (let okp (bytes.xor_pattern_unchecked h off (const u64 16) pat))
+    (let pat_w (call mask_pat_word pat))
+    (call mask_xor_short h off (const u64 16) pat pat_w)
     (let rest (sub len (const u64 16)))
     (let mainlen (band rest (const u64 18446744073709551584)))
     (let moff (add off (const u64 16)))
@@ -205,7 +254,7 @@
       (do))
     (let taillen (sub rest mainlen))
     (if (gt taillen (const u64 0)) (do
-      (let okt (bytes.xor_pattern_unchecked h (add moff mainlen) taillen pat)))
+      (call mask_xor_short h (add moff mainlen) taillen pat pat_w))
       (do))
     (return (const bool true)))
 
@@ -301,7 +350,7 @@
     (let h (bytes.new (add take (const u64 8))))
     (let ok (bytes.append_range h data off (add off take)))
     (let pat (call mask_pattern_set pat_h mk phase))
-    (let ok2 (bytes.xor_pattern h (const u64 0) take pat))
+    (let ok2 (bytes.xor_pattern_unchecked h (const u64 0) take pat))
     (let out (bytes.take_string h))
     (bytes.free h)
     (return out))
