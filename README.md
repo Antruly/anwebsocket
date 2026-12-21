@@ -358,10 +358,11 @@ missing primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 A separate C ABI microbenchmark (`make bench-capi`) compares one-shot and
 reusable-context C calls through `libanwebsocket.so` with libuvcpp's own
 parser, uWebSockets UTF-8 validation and direct zlib. In the 3x9-round run on
-core 0, the reusable/fast lanes are 2.35x faster than libuvcpp for
-`frame_parse_small`, 5.66x for `frame_build_256`, 3.45x than uWebSockets for
-`text_utf8_1k` and 2.16x for `text_utf8_64k`; mask stays 7.2x/10.2x and
-`permessage_deflate_4k` is 1.00x with direct zlib (95.5% of its Ir is zlib).
+core 0, the reusable/fast lanes are 2.32x faster than libuvcpp for
+`frame_parse_small`, 5.72x for `frame_build_256`, 3.51x than uWebSockets for
+`text_utf8_1k` and 2.16x for `text_utf8_64k`; mask stays 7.5x/10.4x and
+`permessage_deflate_4k` is 0.97x wall time with direct zlib (95.5% of its Ir
+is zlib).
 See the full table, host load, Ir and copy semantics in
 [docs/C_API.md](docs/C_API.md).
 

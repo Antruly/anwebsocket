@@ -43,10 +43,10 @@ Commits; while pre-1.0, releases increment the minor version.
   compression input uses a zero-copy stack `bytes`-handle mirror and reuses
   output capacity. `make bench-capi` now runs 3 passes x 9 alternating rounds
   with host load and median/min output plus `LD_BIND_NOW` Callgrind Ir. On
-  core 0 the reusable/fast lanes reach 2.35x libuvcpp on `frame_parse_small`,
-  5.66x on `frame_build_256`, 3.45x uWebSockets on `text_utf8_1k` and 2.16x
-  on `text_utf8_64k`; mask stays 7.2x/10.2x and `permessage_deflate_4k` is
-  1.00x with zlib (95.5% of Ir is zlib).
+  core 0 the reusable/fast lanes reach 2.32x libuvcpp on `frame_parse_small`,
+  5.72x on `frame_build_256`, 3.51x uWebSockets on `text_utf8_1k` and 2.16x
+  on `text_utf8_64k`; mask stays 7.5x/10.4x and `permessage_deflate_4k` is
+  0.97x wall time with zlib (95.5% of Ir is zlib).
 - Repository rules and documentation aligned with the AnLang repositories:
   `README.md` / `README.zh-CN.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
   `SECURITY.md`, `GOVERNANCE.md`, `DISCLAIMER.md`, `AGENTS.md`,

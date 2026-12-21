@@ -563,8 +563,8 @@ Workloads reuse the repository message shapes (`mask_unmask_1k/64k`,
 64-frame `frame_parse_small`, masked 256-byte `frame_build_256`,
 `text_utf8_1k/64k`, 4 KiB `permessage_deflate_4k`). The reported run used
 `PASSES=3 ROUNDS=9` (27 samples per lane, alternating order), `taskset -c 0`,
-median/min ns per operation; host load average was `4.16 5.04 5.24` at start
-and `4.41 5.03 5.23` at end. Ir is collected with Callgrind
+median/min ns per operation; host load average was `5.94 5.33 5.30` at start
+and `6.43 5.52 5.37` at end. Ir is collected with Callgrind
 `--collect-atstart=no --toggle-collect=<measured helper>` and `LD_BIND_NOW=1`
 (parse: one 64-frame block divided by 64; deflate: 10 calls divided by 10 to
 exclude one-time lazy zlib child-context setup). `make bench-capi` reports the
@@ -590,20 +590,20 @@ PLT/context setup) is retained for comparison:
 
 | workload | unit | old C ABI median/min ns | new C ABI median/min ns | ref median/min ns | old ref/anws | new ref/new | old Ir | new Ir | ref Ir | ref |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 50.44 / 43.12 | - | 363.99 / 327.80 | 7.22x | 7.22x | 411 | 411 | 2530 | uvcpp |
-| mask_unmask_64k | bytes | 2167.55 / 1966.53 | - | 22036.05 / 20268.29 | 10.17x | 10.17x | 18555 | 18555 | 155746 | uvcpp |
-| frame_parse_small | frames | 89.67 / 79.75 | 22.27 / 19.35 | 52.23 / 46.87 | 0.58x | 2.35x | 1384 | 334 | 713 | uvcpp |
-| frame_build_256 | frames | - | 15.36 / 13.94 | 86.99 / 78.11 | - | 5.66x | - | 265 | 993 | uvcpp |
-| text_utf8_1k | bytes | 14.51 / 12.35 | 15.36 / 13.26 | 53.07 / 49.38 | 3.66x | 3.45x | 256 | 272 | 672 | uws |
-| text_utf8_64k | bytes | 956.98 / 804.44 | 986.33 / 883.05 | 2134.45 / 1925.23 | 2.23x | 2.16x | 7816 | 7832 | 40992 | uws |
-| permessage_deflate_4k | messages | 6127.66 / 5573.08 | - | 6108.73 / 5533.88 | 1.00x | 1.00x | 46010 | 46010 | 43923 | zlib |
+| mask_unmask_1k | bytes | 61.38 / 50.61 | - | 457.63 / 363.60 | 7.46x | 7.46x | 411 | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 2722.32 / 2137.83 | - | 28168.31 / 22494.86 | 10.35x | 10.35x | 18555 | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 114.20 / 101.18 | 28.36 / 25.03 | 65.72 / 59.37 | 0.58x | 2.32x | 1384 | 334 | 713 | uvcpp |
+| frame_build_256 | frames | - | 19.36 / 17.11 | 110.72 / 99.26 | - | 5.72x | - | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 18.51 / 15.84 | 19.32 / 18.01 | 67.80 / 59.21 | 3.66x | 3.51x | 256 | 272 | 672 | uws |
+| text_utf8_64k | bytes | 1234.00 / 1089.89 | 1230.50 / 1107.27 | 2654.63 / 2314.94 | 2.15x | 2.16x | 7816 | 7832 | 40992 | uws |
+| permessage_deflate_4k | messages | 7875.47 / 6865.32 | - | 7632.19 / 7123.61 | 0.97x | 0.97x | 46010 | 46010 | 43923 | zlib |
 
 Ratios are `ref / anws` (values below 1x mean the C ABI lane is slower).
-Target verdicts for the reusable/fast lanes: `frame_parse_small` 2.35x
-(>=2.0x PASS, Ir 334 vs 713 = 2.13x), `frame_build_256` 5.66x (>=2.0x PASS,
-Ir 265 vs 993 = 3.75x), `text_utf8_1k` 3.45x (>=2.0x PASS, Ir 272 vs 672 =
+Target verdicts for the reusable/fast lanes: `frame_parse_small` 2.32x
+(>=2.0x PASS, Ir 334 vs 713 = 2.13x), `frame_build_256` 5.72x (>=2.0x PASS,
+Ir 265 vs 993 = 3.75x), `text_utf8_1k` 3.51x (>=2.0x PASS, Ir 272 vs 672 =
 2.47x), `text_utf8_64k` 2.16x (>=1.0x PASS, Ir 7832 vs 40992 = 5.23x), mask
-7.22x/10.17x (PASS, unchanged). `permessage_deflate_4k` is 1.00x wall time
+7.46x/10.35x (PASS, unchanged). `permessage_deflate_4k` is 0.97x wall time
 and 46010 vs 43923 Ir (+4.75% vs direct zlib): zlib's DEFLATE+INFLATE core is
 95.5% of the Ir count, so even a zero-cost wrapper caps at ~1.05x relative to
 the same zlib settings; reaching 2x would require changing zlib or the

@@ -318,8 +318,8 @@ libuvcpp's read-only `uvcpp_ws_parser.cpp` (mask/parse/build), uWebSockets
 `isValidUtf8` (UTF-8) and direct zlib raw deflate/inflate at the same level 3
 / memLevel 4 settings (4 KiB message roundtrip). The reported run uses
 `PASSES=3 ROUNDS=9` (27 samples/lane, alternating order) pinned to core 0,
-median/min ns/op, and records host load (`4.16 5.04 5.24` -> `4.41 5.03
-5.23`). Callgrind Ir/op is collected inside the measured helper with
+median/min ns/op, and records host load (`5.94 5.33 5.30` -> `6.43 5.52
+5.37`). Callgrind Ir/op is collected inside the measured helper with
 `LD_BIND_NOW=1` (parse: one 64-frame block / 64; deflate: 10 calls / 10 to
 exclude one-time lazy zlib child-context setup). The `anws_ctx` lanes copy
 input once per feed into the context pending buffer (build/UTF-8 read caller
@@ -329,13 +329,13 @@ results. Full table, historical baseline, target verdicts and floor evidence:
 
 | workload | unit | anws_ctx/new ns/op | ref ns/op | new ref/anws | new Ir/op | ref Ir/op | ref |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 50.44 (anws) | 363.99 | 7.22x | 411 | 2530 | uvcpp |
-| mask_unmask_64k | bytes | 2167.55 (anws) | 22036.05 | 10.17x | 18555 | 155746 | uvcpp |
-| frame_parse_small | frames | 22.27 | 52.23 | 2.35x | 334 | 713 | uvcpp |
-| frame_build_256 | frames | 15.36 | 86.99 | 5.66x | 265 | 993 | uvcpp |
-| text_utf8_1k | bytes | 15.36 | 53.07 | 3.45x | 272 | 672 | uws |
-| text_utf8_64k | bytes | 986.33 | 2134.45 | 2.16x | 7832 | 40992 | uws |
-| permessage_deflate_4k | messages | 6127.66 (anws) | 6108.73 | 1.00x | 46010 | 43923 | zlib |
+| mask_unmask_1k | bytes | 61.38 (anws) | 457.63 | 7.46x | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 2722.32 (anws) | 28168.31 | 10.35x | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 28.36 | 65.72 | 2.32x | 334 | 713 | uvcpp |
+| frame_build_256 | frames | 19.36 | 110.72 | 5.72x | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 19.32 | 67.80 | 3.51x | 272 | 672 | uws |
+| text_utf8_64k | bytes | 1230.50 | 2654.63 | 2.16x | 7832 | 40992 | uws |
+| permessage_deflate_4k | messages | 7875.47 (anws) | 7632.19 | 0.97x | 46010 | 43923 | zlib |
 
 The previous table (119.60 ns parse at 0.60x, 134.71 ns build at 0.85x,
 82.10 ns UTF-8 1k at 0.69x, 0.94x deflate) is retained in

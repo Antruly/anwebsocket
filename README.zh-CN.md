@@ -302,9 +302,9 @@ RSS 均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 另有独立的 C ABI 微基准（`make bench-capi`），对比一次性与可复用上下文
 C 调用、libuvcpp 自有解析器、uWebSockets UTF-8 校验和直接 zlib。3×9 轮核心 0
-绑核结果中，可复用/快路径相对参考为：`frame_parse_small` 2.35×、
-`frame_build_256` 5.66×、`text_utf8_1k` 3.45×、`text_utf8_64k` 2.16×；掩码保持
-7.2×/10.2×；`permessage_deflate_4k` 为 1.00×（Ir 的 95.5% 为 zlib 本身）。
+绑核结果中，可复用/快路径相对参考为：`frame_parse_small` 2.32×、
+`frame_build_256` 5.72×、`text_utf8_1k` 3.51×、`text_utf8_64k` 2.16×；掩码保持
+7.5×/10.4×；`permessage_deflate_4k` 为 0.97×（Ir 的 95.5% 为 zlib 本身）。
 完整表格、宿主负载、Ir 与拷贝口径见 [docs/C_API.md](docs/C_API.md)。
 
 ## 贡献与许可
