@@ -308,6 +308,35 @@ interop behavior remain covered by the compression suite.
    headroom on this host because the 128-byte helper is already at the C
    reference floor.
 
+## C ABI microbenchmark (not an HttpArena result)
+
+`make bench-capi` builds `tests/bench/bench_capi.cpp` and runs
+`tests/bench/bench_capi.py`, comparing C calls through
+`build/libanwebsocket.so` with libuvcpp's read-only `uvcpp_ws_parser.cpp`
+(mask/parse/build), uWebSockets `isValidUtf8` (UTF-8) and direct zlib raw
+deflate/inflate at the same level 3 / memLevel 4 settings (4 KiB message
+roundtrip). Nine alternating rounds on core 0, median ns/op; Callgrind Ir/op
+is collected inside the measured helper (parse: one 64-frame block / 64). The
+anwebsocket lane includes the documented C ABI input copies and result/context
+handle overhead; these numbers are not HttpArena or end-to-end libuvcpp
+results. Full table and interpretation: [C_API.md](C_API.md#microbenchmark-not-an-httparena-result).
+
+| workload | unit | anws ns/op | ref ns/op | ref/anws | anws Ir/op | ref Ir/op | ref |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
+| mask_unmask_1k | bytes | 59.73 | 471.17 | 7.89x | 1137 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 2965.09 | 30213.62 | 10.19x | 19281 | 155746 | uvcpp |
+| frame_parse_small | frames | 119.60 | 71.68 | 0.60x | 1493 | 726 | uvcpp |
+| frame_build_256 | frames | 134.71 | 115.14 | 0.85x | 7153 | 993 | uvcpp |
+| text_utf8_1k | bytes | 82.10 | 56.66 | 0.69x | 4927 | 672 | uws |
+| text_utf8_64k | bytes | 3286.28 | 3344.17 | 1.02x | 77934 | 40992 | uws |
+| permessage_deflate_4k | messages | 8170.05 | 7647.62 | 0.94x | 96750 | 70353 | zlib |
+
+The parse/build/UTF-8 lanes pay documented C ABI input copies and result
+handle allocation/free; mask uses the word-XOR raw-pointer path (8–10x faster
+than libuvcpp's scalar loop, slower than the bytes-handle AVX2 path). Deflate
+overhead over direct zlib with matching settings is ~10–15% (mostly staging
+buffer copies and PMD dispatch).
+
 ## Reproduce
 
 ```sh

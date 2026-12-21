@@ -8,6 +8,30 @@ Commits; while pre-1.0, releases increment the minor version.
 
 ### Added
 
+- C ABI shared library (`make lib` -> `build/libanwebsocket.so`;
+  `include/anwebsocket.h`, `src/capi.anl`) exporting 46 `anws_` symbols:
+  incremental frame parser handles (`anws_parser_new/new_ex/free/reset/execute/
+  take_result/error/max_frame_size`) with role/RSV1/non-minimal flags and
+  header-time `max_frame_size` checks, opaque result handles
+  (`anws_result_*`: FIN/RSV/opcode/masked/mask_key/lengths/payload pointer and
+  two-phase copy), frame size/build (`anws_frame_wire_size`,
+  `anws_build_frame` with RSV bits and optional mask key),
+  zero-copy `anws_mask_inplace` over a raw-pointer word path in `src/mask.anl`,
+  UTF-8 validation (`anws_utf8_validate/_ex`), close payload parse/build,
+  error names, raw zlib context handles (`anws_deflate_ctx_*`,
+  `anws_inflate_ctx_*`) and role-aware permessage-deflate contexts
+  (`anws_pmd_new/free/compress/decompress/output_len/output_ptr/
+  extension_header`). `scripts/build_lib.sh` emits LLVM IR with
+  `anlangc ffi-emit-llvm`, links a PIC/hidden FFI bridge object and the static
+  AnLang runtime; `ldd` depends on libc/libm/libz/libcrypto. Added
+  `tests/capi_smoke.py` (559 checks; includes 181 ported Autobahn/vector cases,
+  split invariance, buffer semantics and external-zlib compression checks),
+  `tests/capi_c_smoke.c` (65 checks), `make lib`, `make capi-smoke`,
+  `make capi-test`, and `make bench-capi` (`tests/bench/bench_capi.cpp`/`.py`)
+  comparing the C ABI with libuvcpp's parser, uWebSockets UTF-8 validation and
+  direct zlib (a C ABI microbenchmark, not an HttpArena result). Documented in
+  `docs/C_API.md` with ownership, error codes, threading/`dlmopen` isolation,
+  libuvcpp adapter notes and limitations.
 - Repository rules and documentation aligned with the AnLang repositories:
   `README.md` / `README.zh-CN.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
   `SECURITY.md`, `GOVERNANCE.md`, `DISCLAIMER.md`, `AGENTS.md`,

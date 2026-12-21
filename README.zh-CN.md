@@ -35,11 +35,14 @@ src/
   deflate.anl    RFC 7692 原始 DEFLATE/INFLATE 包装
   handshake.anl  服务端/客户端 Upgrade 握手与扩展协商
   conn.anl       连接状态机、事件队列、收发 API
+  capi.anl       C ABI 共享库封装（anws_ 解析器/结果/辅助函数）
   main.anl       行式测试/诊断 CLI
+include/         anwebsocket.h（C11/C++ 公共头文件）
 ffi/             OpenSSL SHA-1 + zlib 桥接与 .anlbind/ABI 绑定
-tests/           logic_test.anl 与 Python 向量/Autobahn/压缩/split/fuzz 测试
-tests/bench/     uWS WebSocketProtocol 基准、AnLang 基准与驱动
-docs/            COMPLIANCE.md、BENCHMARKS.md
+tests/           logic_test.anl 与 Python 向量/Autobahn/压缩/split/fuzz 测试、
+                 capi_smoke.py 与 capi_c_smoke.c
+tests/bench/     uWS WebSocketProtocol 基准、AnLang 基准、C ABI 微基准
+docs/            COMPLIANCE.md、BENCHMARKS.md、C_API.md
 ```
 
 ## 快速开始
@@ -53,6 +56,9 @@ make build                 # build/anwebsocket + build/logic_test（--cpu native
 make test                  # logic + vectors + Autobahn 移植 + 压缩 + split + fuzz
 make build-bench           # build/bench_uws、build/bench_anwebsocket(+_baseline)
 make bench                 # REPEATS=3 ROUNDS=15 交替基准
+make lib                   # C ABI 共享库 build/libanwebsocket.so
+make capi-test             # C ABI ctypes + C11 smoke 测试
+make bench-capi            # 可选 C ABI 微基准（非 HttpArena 结果）
 ```
 
 ```make
@@ -246,6 +252,8 @@ free <slot>
 | `tests/compression_test.py` | 13 通过，0 失败（RFC 7692，含外部 zlib 解码校验） |
 | `tests/split_test.py` | 20 通过，0 失败（5227 个切分会话及 recv-bytes 对照） |
 | `tests/fuzz_test.py` | 9 项检查通过，0 失败（2930 条随机/变异/合法流） |
+| `tests/capi_smoke.py` | 559 通过，0 失败（ctypes 调 C ABI；含 181 个移植 Autobahn/向量用例） |
+| `tests/capi_c_smoke.c` | 65 项检查通过（C11 链接/ABI smoke） |
 
 RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（包括未运行上游
 Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
@@ -277,6 +285,11 @@ Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 C AVX2 参考中位数并接近其最小样本，在该硬件上不可达。第二阶段（领先 HttpArena
 最顶实现 30%）**未测量/未达到**（未构建运行 Proa/ntex/tako 等框架）。各负载峰值
 RSS 均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
+另有独立的 C ABI 微基准（`make bench-capi`），对比经
+`libanwebsocket.so` 的 C 调用与 libuvcpp 自有解析器、uWebSockets UTF-8 校验
+和直接 zlib；它计入文档所述的 C ABI 输入拷贝，不是 HttpArena 端到端结果。
+微基准表见 [docs/C_API.md](docs/C_API.md)。
 
 ## 贡献与许可
 

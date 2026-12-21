@@ -37,11 +37,14 @@ src/
   deflate.anl    RFC 7692 raw DEFLATE/INFLATE wrappers
   handshake.anl  server/client Upgrade handshake and extension negotiation
   conn.anl       connection state machine, event queue, send/receive API
+  capi.anl       C ABI shared library wrapper (anws_ parser/result/helpers)
   main.anl       line-oriented test/diagnostic CLI
+include/         anwebsocket.h (C11/C++ public header)
 ffi/             OpenSSL SHA-1 + zlib bridge and .anlbind/ABI bindings
-tests/           logic_test.anl, Python vector/Autobahn/compression/split/fuzz suites
-tests/bench/     uWS WebSocketProtocol harness, AnLang benchmark, driver
-docs/            COMPLIANCE.md, BENCHMARKS.md
+tests/           logic_test.anl, Python vector/Autobahn/compression/split/fuzz suites,
+                 capi_smoke.py and capi_c_smoke.c
+tests/bench/     uWS WebSocketProtocol harness, AnLang benchmark, C ABI microbenchmark
+docs/            COMPLIANCE.md, BENCHMARKS.md, C_API.md
 ```
 
 ## Quick start
@@ -56,6 +59,9 @@ make build                 # build/anwebsocket + build/logic_test (--cpu native)
 make test                  # logic + vectors + Autobahn port + compression + split + fuzz
 make build-bench           # build/bench_uws, build/bench_anwebsocket(+_baseline)
 make bench                 # REPEATS=3 ROUNDS=15 alternating benchmark
+make lib                   # C ABI shared library build/libanwebsocket.so
+make capi-test             # C ABI ctypes + C11 smoke tests
+make bench-capi            # optional C ABI microbenchmark (not HttpArena)
 ```
 
 ```make
@@ -224,6 +230,41 @@ These modules are usable directly:
   The benchmark hot path uses one FFI call each for deflate and inflate with
   no per-call copies or allocations.
 
+### C ABI shared library
+
+`make lib` builds `build/libanwebsocket.so` from `src/capi.anl`
+(`(module anwebsocket.capi)`) with the public header
+[`include/anwebsocket.h`](include/anwebsocket.h). `scripts/build_lib.sh` emits
+LLVM IR with `anlangc ffi-emit-llvm`, compiles the PIC/hidden FFI bridge
+object and links the AnLang runtime statically; `ldd` depends only on libc,
+libm, libz and libcrypto. All 46 exported symbols use the `anws_` prefix and
+cover:
+
+- incremental frame parsing (`anws_parser_new/new_ex/free/reset/execute/
+  take_result/error/max_frame_size`) with `max_frame_size` checked when the
+  header is available, arbitrary chunking, multiple frames per input via
+  consumed loops, roles/flags (`ANWS_ROLE_*`, RSV1/non-minimal flags) and
+  opaque result handles (`anws_result_*`) exposing FIN/RSV/opcode/masked/
+  mask_key/payload pointer or two-phase copy;
+- frame building (`anws_frame_wire_size`, `anws_build_frame` for masked/
+  unmasked frames with RSV bits, byte-identical to the existing encoding path
+  for normal frames) and zero-copy in-place masking (`anws_mask_inplace` with
+  offset);
+- strict UTF-8 validation (`anws_utf8_validate`/`_ex` with error offset) and
+  close payload parse/build (`anws_close_parse`/`anws_close_build`);
+- zlib context APIs (`anws_deflate_ctx_*`, `anws_inflate_ctx_*`) and
+  permessage-deflate helpers (`anws_pmd_new/free/compress/decompress/
+  output_len/output_ptr/extension_header`) with direction-aware context
+  takeover/no-context takeover, 64 MiB default inflate bound and 512 MiB
+  zlib message limit.
+
+Handles are single-threaded; the AnLang runtime keeps process-global
+allocation state without a lock, so synchronize calls externally or isolate
+runtimes per thread (`dlmopen`/separate `.so` copies, documented but not
+exercised by the test suite). Inputs are copied by the C ABI except for
+`anws_mask_inplace` and context output pointers. API details, ownership,
+limits and libuvcpp adapter notes are in [docs/C_API.md](docs/C_API.md).
+
 ## Test CLI
 
 `build/anwebsocket` reads newline-separated commands from stdin and prints
@@ -264,6 +305,8 @@ Latest local run (`make build` and the Python suites):
 | `tests/compression_test.py` | 13 passed, 0 failed (RFC 7692, external zlib decode) |
 | `tests/split_test.py` | 20 passed, 0 failed (5227 split sessions plus recv-bytes sweep) |
 | `tests/fuzz_test.py` | 9 checks passed, 0 failed (2930 random/mutated/valid streams) |
+| `tests/capi_smoke.py` | 559 passed, 0 failed (C ABI via ctypes; 181 ported Autobahn/vector cases) |
+| `tests/capi_c_smoke.c` | 65 checks PASS (C11 link/ABI smoke) |
 
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for RFC clause mapping, Autobahn
 coverage details, negotiation semantics and known limitations (including the
@@ -302,6 +345,12 @@ Stage 2 (30% beyond the top HttpArena frameworks) was **not
 measured/achieved**; no leaderboard frameworks were run. Peak RSS is lower for
 anwebsocket on every workload (see `docs/BENCHMARKS.md`). Remaining gaps and
 missing primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+A separate C ABI microbenchmark (`make bench-capi`) compares C calls through
+`libanwebsocket.so` with libuvcpp's own parser, uWebSockets UTF-8 validation
+and direct zlib; it includes the documented C ABI input copies and is not an
+HttpArena result. See the microbenchmark table in
+[docs/C_API.md](docs/C_API.md).
 
 ## Contributing and licence
 

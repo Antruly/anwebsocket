@@ -288,3 +288,37 @@ reusable-buffer spans, `ws_conn_apply_handshake`, limits).
   regressions are caught by `ffi-check`/tests against the pinned toolchain.
 - Upstream Autobahn runner, Python `websockets` differential and the full
   12.x/13.x 1000-message corpus were not run here (see §6).
+
+## 8. C ABI coverage
+
+The C ABI shared library (`src/capi.anl`, `include/anwebsocket.h`,
+`docs/C_API.md`) exposes the frame-level protocol layer without changing the
+AnLang semantics:
+
+- Incremental parsing uses `parse_frame` (roles, RSV1/non-minimal flags,
+  mask-direction, control-frame, reserved-opcode, non-minimal-length and
+  64-bit-MSB checks) and copies the unmasked payload into an owned result.
+  `max_frame_size` is enforced when the complete frame header (including any
+  mask key) is available, matching `parse_frame`; tests feed only an oversized
+  header to verify the error precedes payload delivery.
+- Frame building reuses `append_frame_string`/`encode_frame` header and
+  masking logic; tests compare built bytes with `wslib.frame` and the CLI
+  `conn_encode_frame` output (masked client and unmasked server frames).
+- `anws_mask_inplace` uses the raw-pointer word-XOR path in `src/mask.anl` and
+  is cross-checked against the Python reference for zero/arbitrary keys,
+  lengths 0..1000 and key-cycle offsets on unaligned buffers.
+- `anws_utf8_validate`/`_ex` use `utf8val.feed_bytes` (strict RFC 3629 with
+  `bad_off` reporting) and are checked against the `UTF8_VECTORS` corpus.
+- `anws_close_parse`/`_build` use `parse_close_payload`/`encode_close_payload`
+  (empty/1-byte payload rules, valid/invalid close codes, UTF-8 reason,
+  code-0 empty build).
+- `anws_deflate_ctx_*`/`anws_inflate_ctx_*` and `anws_pmd_*` wrap the same
+  zlib raw streams (`Z_SYNC_FLUSH`, 00 00 ff ff strip/append, context
+  takeover/no-context-takeover, bounded inflate); tests decode C ABI streams
+  with an independent Python zlib object and compare compressed frames with
+  the existing CLI connection compression path.
+- `tests/capi_smoke.py` (559 checks, including 181 ported Autobahn/vector cases
+  and every-single-cut split invariance) and `tests/capi_c_smoke.c` (65
+  checks) pass. The C ABI is frame-level only: handshake and connection state
+  machine APIs remain AnLang-only, and `anws_utf8_validate`/parser inputs are
+  copied as documented.
