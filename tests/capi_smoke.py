@@ -1910,10 +1910,47 @@ def test_connection_layer(c):
     check(c.lib.anws_hs_ok(hcp2) == 0 and
           c.lib.anws_hs_error(hcp2) == 14,
           "C response window exceeds offer rejected")
+    # Explicit offer with no_context_takeover parses even when the generic
+    # ClientOptions fields are left zeroed (Autobahn 13.2/13.5-13.7 shape).
+    co3 = ClientOptions()
+    co3.host = b"example.com"
+    co3.host_len = 11
+    co3.target = b"/"
+    co3.target_len = 1
+    offers3 = (b"permessage-deflate; server_no_context_takeover; "
+               b"client_no_context_takeover")
+    co3.extensions = offers3
+    co3.extensions_len = len(offers3)
+    hq3 = c.lib.anws_handshake_client_request(
+        ctypes.cast(ctypes.c_char_p(b"dGhlIHNhbXBsZSBub25jZQ=="), u8p), 24,
+        ctypes.byref(co3))
+    q3req = c.hs_str(hq3, 0)
+    sop3 = ServerOptions()
+    sop3.max_header_bytes = 65536
+    sop3.enable_deflate = 1
+    sop3.server_max_window_bits = 15
+    sop3.client_max_window_bits = 15
+    q3p = ctypes.c_char_p(q3req)
+    hsp3 = c.lib.anws_handshake_server(ctypes.cast(q3p, u8p), len(q3req),
+                                       ctypes.byref(sop3))
+    r3 = c.hs_str(hsp3, 0)
+    r3p = ctypes.c_char_p(r3)
+    hcp3 = c.lib.anws_handshake_client_parse(
+        ctypes.cast(r3p, u8p), len(r3),
+        ctypes.cast(ctypes.c_char_p(b"dGhlIHNhbXBsZSBub25jZQ=="), u8p), 24,
+        ctypes.byref(co3))
+    check(c.lib.anws_hs_ok(hcp3) == 1 and
+          c.lib.anws_hs_deflate(hcp3) == 1 and
+          c.lib.anws_hs_server_no_context_takeover(hcp3) == 1 and
+          c.lib.anws_hs_client_no_context_takeover(hcp3) == 1,
+          "C explicit no-context offer parsed with zeroed opts")
     c.lib.anws_hs_free(hq)
     c.lib.anws_hs_free(hsp)
     c.lib.anws_hs_free(hcp)
     c.lib.anws_hs_free(hcp2)
+    c.lib.anws_hs_free(hq3)
+    c.lib.anws_hs_free(hsp3)
+    c.lib.anws_hs_free(hcp3)
 
     # Bad accept value rejected by client parse.
     greq = (b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
@@ -2256,6 +2293,34 @@ def test_connection_layer(c):
           "C streaming chunks roundtrip")
     c.lib.anws_deflate_ctx_free(dc)
     c.lib.anws_inflate_ctx_free(ic)
+
+    # Incremental inflate of a fragmented compressed message: the first
+    # non-final frame must produce a fragment event before the final frame
+    # arrives, and the final frame completes the message.
+    so = _conn_opts(0, flags=1 | 2 | 8 | 16, seed=0)
+    sc = c.lib.anws_conn_new(ctypes.byref(so))
+    check(sc > 0, "C streaming inflate conn")
+    stream_payload = bytes(((i * 37) + (i >> 5)) & 0xFF for i in range(40000))
+    dc = c.lib.anws_deflate_ctx_new(15, -1)
+    rc = c.lib.anws_deflate_ctx_compress_chunk(
+        dc, ctypes.cast(ctypes.c_char_p(stream_payload), u8p),
+        len(stream_payload), True)
+    check(rc == 0, "C streaming inflate compress")
+    comp = c.pmd_output(dc, "deflate_ctx")
+    c.lib.anws_deflate_ctx_free(dc)
+    mid = max(1, len(comp) // 2)
+    c.conn_feed(sc, c.build(2, False, 1, comp[:mid], KEY))
+    evs1 = c.conn_events(sc)
+    frags1 = [e for e in evs1 if e[0] == 2]
+    check(len(frags1) >= 1 and len(frags1[0][4]) > 0 and
+          not any(e[0] == 3 for e in evs1),
+          "C streaming inflate emits partial fragment before final frame")
+    c.conn_feed(sc, c.build(0, True, 0, comp[mid:], KEY))
+    evs2 = c.conn_events(sc)
+    comps2 = [e[4] for e in evs2 if e[0] == 3]
+    check(comps2 == [stream_payload] and not any(e[0] == 7 for e in evs2),
+          "C streaming inflate completes after final frame")
+    c.lib.anws_conn_free(sc)
     NOTES.append("connection layer handshake/events/streaming/pmd cases")
 
 

@@ -1106,15 +1106,19 @@
                          rc rcwb_seen)))
           (do (return (call client_fail resp http_status (call hs_err_extension) key)))
           (do))
-        (if (and rcnc (not off_cnc))
+        ;; When an explicit raw offer list is supplied (have_ext), the offer
+        ;; itself governs all parameter constraints through
+        ;; offers_allow_response(); do not also apply the generic opts fields,
+        ;; which callers may leave zeroed alongside an explicit offer.
+        (if (and (not have_ext) (and rcnc (not off_cnc)))
           (do (return (call client_fail resp http_status (call hs_err_extension) key)))
           (do))
-        (if (and (gt off_swb (const u32 0))
-                 (and (lt off_swb (const u32 15)) (gt rs off_swb)))
+        (if (and (not have_ext) (and (gt off_swb (const u32 0))
+                 (and (lt off_swb (const u32 15)) (gt rs off_swb))))
           (do (return (call client_fail resp http_status (call hs_err_extension) key)))
           (do))
-        (if (and (gt off_cwb (const u32 0))
-                 (and (lt off_cwb (const u32 15)) (gt rc off_cwb)))
+        (if (and (not have_ext) (and (gt off_cwb (const u32 0))
+                 (and (lt off_cwb (const u32 15)) (gt rc off_cwb))))
           (do (return (call client_fail resp http_status (call hs_err_extension) key)))
           (do))
         (return (call hs_result_ok "" "" key expected chosen_proto extensions eneg resp head_len)))
