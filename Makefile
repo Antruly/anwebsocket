@@ -20,7 +20,7 @@ BUILD_ANL := ./scripts/build_anl.sh
 BUILD_LIB := ./scripts/build_lib.sh
 
 .PHONY: all build build-baseline build-bench build-cg build-lib check fmt test logic-test vectors-test \
-        autobahn compression-test split-test fuzz-test bench lib capi-smoke capi-test bench-capi clean
+        autobahn autobahn-matrix compression-test split-test fuzz-test bench lib capi-smoke capi-test bench-capi clean
 
 all: build
 
@@ -63,6 +63,9 @@ vectors-test: build
 
 autobahn: build
 	python3 tests/autobahn_test.py
+
+autobahn-matrix: lib build
+	python3 tests/autobahn_matrix.py
 
 compression-test: build
 	python3 tests/compression_test.py
