@@ -30,7 +30,8 @@ Validated on the server side (`handshake_server_opts`, default
 - header names are RFC 7230 tokens; values reject C0 controls except HTAB and
   reject DEL; obs-fold is rejected; duplicate key/version/host are rejected;
 - optional `Origin`, `Sec-WebSocket-Protocol` (comma-separated tokens, exact
-  match; only an offered protocol can be selected) and
+  match; the server option may be a comma-separated preference list and the
+  first server preference offered by the client is selected), and
   `Sec-WebSocket-Extensions`;
 - `Sec-WebSocket-Accept = Base64(SHA1(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))`.
   SHA-1 is computed by OpenSSL EVP through `ffi/anwebsocket_bridge.c`; Base64
@@ -45,15 +46,21 @@ Validated on the server side (`handshake_server_opts`, default
 Client side:
 
 - `handshake_client_request(key, opts)` validates the 24-char Base64 key
-  (16-byte payload), requires the caller to supply the key (randomness is the
-  caller's responsibility in a sans-IO library), and emits the HTTP request with
-  `Host`, `Upgrade`, `Connection`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version:
-  13`, optional `Origin`, protocol list and permessage-deflate offer;
-- `handshake_client_parse_opts(resp, key, opts)` requires `HTTP/1.1 101`, a
+  (16-byte payload), and emits the HTTP request with `Host`, `Upgrade`,
+  `Connection`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version: 13`, optional
+  `Origin`, protocol list and permessage-deflate offer. `crypto.client_key`
+  generates a fresh key from OpenSSL `RAND_bytes` (the C ABI generates one when
+  `key == NULL && key_len == 0`); callers may also supply an explicit key.
+  `handshake_client_request_ext(resp, key, opts, ext_offer)` emits an explicit
+  raw `Sec-WebSocket-Extensions` offer list (multiple comma-separated
+  permessage-deflate offers).
+- `handshake_client_parse_opts(resp, key, opts)` (and
+  `handshake_client_parse_ext` for raw offers) requires `HTTP/1.1 101`, a
   single `Sec-WebSocket-Accept` equal to the expected value, token checks on
   `Upgrade`/`Connection`, a returned subprotocol that was offered, and an
-  extension response that was offered and parses as permessage-deflate. Non-101
-  statuses report `hs_err_status` with the parsed HTTP status.
+  extension response compatible with at least one offered permessage-deflate
+  configuration (unoffered response parameters are rejected). Non-101 statuses
+  report `hs_err_status` with the parsed HTTP status.
 
 Handshake errors produced by the vector suite include RFC 6455's key example
 (`dGhlIHNhbXBsZSBub25jZQ==` → `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`), case-insensitive
@@ -79,8 +86,10 @@ helpers. `src/mask.anl` provides masking/unmasking.
   echoed in pong frames.
 - Masking direction is enforced: client→server frames must have MASK=1;
   server→client frames must have MASK=0. Server-side send helpers emit
-  unmasked frames; client-side helpers mask with a per-frame key derived from
-  `mask_seed`/counter. Payload lengths always use minimal encoding on send.
+  unmasked frames; client-side helpers draw a fresh per-frame key from OpenSSL
+  `RAND_bytes` when `mask_seed == 0` (default), use a reproducible seed/counter
+  only when a nonzero test seed is selected, or use an explicitly injected
+  key. Payload lengths always use minimal encoding on send.
 - Receive length rules: non-minimal 16-bit/64-bit encodings and a 64-bit length
   with the most-significant bit set are rejected by default
   (`err_non_minimal` / `err_protocol`); `allow_non_minimal` in `ws_options`
@@ -141,8 +150,15 @@ spans. Events: `ev_message_start(1)`, `ev_fragment(2)`,
 `ev_message_complete(3)`, `ev_ping(4)`, `ev_pong(5)`, `ev_close(6)`,
 `ev_error(7)`. Flags carry FIN (`1`) and compressed (`2`) bits.
 
-- `ws_recv` accepts arbitrary chunking and buffers incomplete trailing bytes
-  as a pinned slice; it returns the number of input bytes consumed.
+- `ws_recv`/`ws_recv_bytes` accept arbitrary chunking and retain incomplete
+  trailing bytes in a reusable mutable buffer (appended in place, so chopped
+  large frames avoid quadratic pending copies); they return the number of input
+  bytes consumed.
+- `ws_send_begin` / `ws_send_write` / `ws_send_end` provide incremental
+  streaming send: fragments/compressed output are produced per write (or on
+  end), without materialising the whole outgoing fragment string at once;
+  `ws_conn_set_paused`/`ws_conn_paused` pause/resume receive feeding, and
+  `ws_conn_timeout_close` is the sans-IO close-deadline hook.
 - On `ping`, an `ev_ping` is queued; with `auto_pong` (default true) a pong
   frame is appended to the outbox returned by `ws_flush`/`ws_take_out`.
 - On `close`, `ev_close` is queued with the code and reason; with
@@ -163,45 +179,42 @@ spans. Events: `ev_message_start(1)`, `ev_fragment(2)`,
 Implemented with raw DEFLATE/INFLATE streams from zlib through
 `ffi/anwebsocket_bridge.c`; the bridge keeps per-connection `z_stream` contexts
 when context takeover is negotiated and never reallocates AnLang buffers. The
-deflate stream uses zlib `memLevel=4` (a cache-friendly hash-table tradeoff)
-and the library default compression level 3 (zlib "fast" configuration);
-`zlib_deflate_new(window_bits, level)` maps negative levels to that default and
-passes explicit 0–9 through unchanged. Inflate can write directly into a
-pre-sized output `bytes` handle's capacity in one bridge call. The benchmark
-`deflate_into`/`inflate_into` path uses one FFI call per direction with no
-per-call copies or allocations; `decompress_message` normally uses one direct
-inflate call into a guessed capacity and falls back to the reusable context
-buffer plus one reserve/copy (three FFI calls) for highly compressible
-messages. Level 3 output is roughly 10–15% larger on 4 KiB text/JSON than
-level 6 (steady-state benchmark payload 41 vs 28 stripped bytes); all streams
-decode with an independent system/Python zlib decoder (covered by
-`tests/compression_test.py`).
+deflate stream uses zlib `memLevel=4` and the library default compression
+level 3 (explicit levels 0–9 pass through); `deflate.anl` exposes both whole-
+message helpers and streaming chunk helpers (`deflate_stream_into`,
+`inflate_stream_into`). All streams decode with an independent
+system/Python zlib decoder (`tests/compression_test.py`).
 
 - Negotiation (`negotiate_deflate_server` / `parse_deflate_response`):
   - accepts `permessage-deflate` offers with `server_no_context_takeover`,
-    `client_no_context_takeover`, `server_max_window_bits=8..15` (value
-    required) and `client_max_window_bits[=8..15]`;
+    `client_no_context_takeover`, `server_max_window_bits=9..15` (value
+    required) and `client_max_window_bits[=9..15]`; window bits 8 is rejected
+    because zlib raw streams require at least 9 (RFC 7692 allows 8..15, so this
+    is a documented interoperability restriction; direct connection options
+    map 8 to 9 for compatibility);
   - rejects malformed/unknown parameters or duplicate parameters by ignoring
-    that offer, selects the first valid offer, and supports quoted parameter
-    values;
-  - server response includes `server_no_context_takeover` and
-    `client_no_context_takeover` when `no_context_takeover` is enabled, and
-    includes `server_max_window_bits` / `client_max_window_bits` values only
-    when offered, bounded by the client's offer and server options;
-  - client request offers the negotiated parameters; client response parsing
-    validates the extension was offered, bounds requested window bits and
-    rejects unoffered extensions/multiple extension responses.
-  - Window bits 8 is accepted in negotiation but zlib's raw `deflateInit2`
-    requires at least 9, so the bridge clamps 8→9 (documented deviation;
-    effective window 9).
+    that offer, selects the first valid offer from a comma-separated offer
+    list, and supports quoted parameter values;
+  - the server echoes `client_no_context_takeover` only when the client
+    offered it (RFC 7692 §7.1.1.1); `server_no_context_takeover` is emitted
+    when the server option is enabled or the client offered it;
+    `server_max_window_bits` / `client_max_window_bits` values are included
+    only when offered (or client bare `client_max_window_bits`), bounded by the
+    client offer and server options;
+  - client request parsing validates the response against the offered
+    configuration (including explicit multi-offer lists), bounds requested
+    window bits, and rejects unoffered extensions/parameters or multiple
+    extension responses.
 - Message format:
-  - outgoing data messages are compressed as one raw DEFLATE stream with
+  - outgoing data messages are compressed as raw DEFLATE with
     `Z_SYNC_FLUSH`, the trailing `00 00 ff ff` is stripped, RSV1 is set on the
-    first frame only, and the compressed bytes may be fragmented by
-    `auto_fragment_size` or `ws_send_text_frag`;
-  - incoming compressed messages accumulate fragments and append the
-    `00 00 ff ff` tail before inflate on the final frame; text is UTF-8
-    validated after decompression; output is bounded by `max_message`
+    first frame only, and compressed bytes may be fragmented by
+    `auto_fragment_size`, `ws_send_text_frag` or streaming send;
+  - incoming compressed messages are inflated incrementally per fragment: each
+    frame feeds the persistent/per-message `z_stream`, emits decompressed
+    `ev_fragment` data immediately (before a final fragment arrives), validates
+    text UTF-8 incrementally, and appends the `00 00 ff ff` tail only on the
+    final fragment. Output is bounded by `max_message` during inflation
     (decompression errors/bombs fail with `err_deflate` / close `1007`);
   - context takeover: when no-context params are false, compressor and
     inflater `z_stream`s persist across messages (`ws_conn_new` /
@@ -215,30 +228,52 @@ decode with an independent system/Python zlib decoder (covered by
 
 The reference cases under
 `/home/zwy/projects/wsrpc-refs/autobahn/autobahntestsuite/autobahntestsuite/case/`
-were read and ported as wire-level vectors in `tests/autobahn_test.py`. The
-upstream Autobahn runner (crossbar/autobahntestsuite environment) was **not
-executed** in this workspace; compliance is verified by the ported vectors plus
-the logic, split and fuzz suites.
+were read and ported as wire-level vectors in `tests/autobahn_test.py` and the
+compression matrices in `tests/autobahn_matrix.py`. The upstream Python
+Autobahn runner (`autobahntestsuite`/`wstest`, crossbar/twisted) is **not
+installed** in this workspace and the read-only source checkout has no built
+runner; therefore compliance is verified by these wire-level ports plus the
+logic, compression, split and fuzz suites, not by the upstream runner.
 
-Ported cases (115 named Autobahn cases, 160 assertions, all passing):
+`tests/autobahn_test.py` (32 case groups, 177 assertions, all passing):
 
-| Category | Cases ported | Notes |
-| --- | ---: | --- |
-| 1.x text/binary echo | 16 (1.1.1–1.1.8, 1.2.1–1.2.8) | lengths 0,125,126,127,128,65535,65536; 997-byte chops |
-| 2.x ping/pong | 11 (2.1–2.11) | payload echo, 125/126 limits, octet chops, unsolicited pong ignored |
-| 3.x reserved bits | 7 (3.1–3.7) | all RSV1/2/3 combinations on data/control frames |
-| 4.x reserved opcodes | 10 (4.1.1–4.1.5, 4.2.1–4.2.5) | 0x3–0x7 and 0xB–0xF |
-| 5.x fragmentation | 20 (5.1–5.20) | control-frame fragmentation, interleaved ping, continuation errors, second data frame, 5.19/5.20 |
-| 6.x UTF-8 | 13 (6.1.1–6.4.4) | empty frames, valid multi-byte splits, invalid unfragmented/1-octet, fail-fast fragments/chops |
-| 7.x close | 37 (7.1.1–7.1.6, 7.3.1–7.3.6, 7.5.1, 7.7.x 13 codes, 7.9.x 9 codes, 7.13.1–7.13.2) | payload lengths, codes, invalid UTF-8, post-close frames |
-| 9.x scale | subset | 64 KiB/256 KiB/1 MiB unfragmented text+binary, 4 MiB fragmented (64 KiB and 1 MiB chunks), 1 MiB chopped (256/2048-byte chops), max_frame/max_message/non-minimal/64-bit-MSB limits; not all 9.3–9.6 payload/chop combinations |
-| 10.x auto-fragment | 1 (10.1.1) | 65536 bytes fragmented at 1300; receive and send frame counts |
-| 12.x/13.x compression | reduced set | `tests/compression_test.py` (13 checks): negotiation params, context takeover/no-takeover, empty/binary/large messages, 256-byte auto-fragment, window bits 9/15, reduced 50-message loop, external system/Python zlib decode of default-level frames, corrupt deflate, inflate cap, RSV1 without negotiation, compressed invalid UTF-8 (not the full 5-dataset × 18-size × 1000-message matrix) |
+| Category | Coverage |
+| --- | --- |
+| 1.x text/binary echo | lengths 0,125,126,127,128,65535,65536; 997-byte chops |
+| 2.x ping/pong | payload echo, 125/126 limits, octet chops, unsolicited pong ignored |
+| 3.x reserved bits | all RSV1/2/3 combinations on data/control frames |
+| 4.x reserved opcodes | 0x3–0x7 and 0xB–0xF |
+| 5.x fragmentation | control-frame fragmentation, interleaved ping, continuation errors, second data frame, 5.19/5.20 |
+| 6.x UTF-8 | empty frames, valid multi-byte splits, invalid unfragmented/1-octet, fail-fast fragments/chops |
+| 7.x close | 7.1.1–7.1.6, 7.3.1–7.3.6, 7.5.1, 7.7.x valid codes, 7.9.x invalid codes, 7.13.1–7.13.2 undefined close codes (5000/65535; strict reject with 1002 reply accepted informationally) |
+| 9.x scale | 9.1/9.2 64 KiB/256 KiB/1 MiB unfragmented text+binary; 9.3/9.4 4 MiB fragmented (64 KiB and 1 MiB chunks); 9.5/9.6 1 MiB chopped (256/2048-byte chops); 9.7/9.8 1000-message text/binary RTT echo matrix for sizes 0/16/64/256/1024/4096; 9.9 bounded 1024×4 KiB fragmented stream (upstream case is disabled/infinite); max_frame/max_message/non-minimal/64-bit-MSB limits |
+| 10.x auto-fragment | 10.1.1 65536 bytes fragmented at 1300; receive and send frame counts |
+| 12.x/13.x compression | `tests/compression_test.py` (13 checks) plus the full matrix below |
 
-Additional vectors in `tests/vectors_test.py` (161 checks):
+`tests/autobahn_matrix.py` is a complete wire-level port of the upstream
+`case12_x_x.py` compression matrices using the C ABI connection layer on the
+server side and an external raw zlib context plus the C ABI frame builder on
+the client side:
+
+- **12.x**: 5 testdata files (`data1.json`, `lena512.bmp`, `pg2229.txt`,
+  `data1.html`, `10.1.1.105.5439.pdf`) × 18 `MSG_SIZES` entries = **90 cases**,
+  1000 messages per case (message lengths 16..131072, including auto-fragment
+  256/1024/4096/32768).
+- **13.x**: 7 permessage-deflate negotiation groups (default, no-context,
+  window bits 9/9, 15/15, no-context+9/9, no-context+15/15, and the multi-offer
+  fallback list) × 18 `MSG_SIZES` = **126 cases**, 1000 messages per case.
+- Total: **216 cases / 216,000 messages**. Each case runs in a fresh forked
+  child process (`ANWS_MATRIX_JOBS`, default 2) so its AnLang runtime memory
+  is released when the case ends; run under `ulimit -v 3000000` (peak single-
+  case RSS observed ~0.76 GiB (795,692 KiB), no cgroup OOM).  Set `ANWS_MATRIX_COUNT=N` for a
+  reduced-count smoke run.
+
+Additional vectors in `tests/vectors_test.py` (165 checks):
 
 - handshake accept example, server/client handshake matrix, error statuses,
-  deflate offer/response negotiation and malformed offers;
+  deflate offer/response negotiation (including multi-offer selection,
+  window-bits-8 rejection and server subprotocol preference order), and
+  malformed offers;
 - mgk25 UTF-8 test sequences (valid/invalid) via the CLI `utf8` command;
 - valid/invalid close code matrix, empty/1-byte close payload, invalid close
   reason;
@@ -247,93 +282,73 @@ Additional vectors in `tests/vectors_test.py` (161 checks):
 
 `tests/split_test.py` feeds representative streams through every single cut
 point, byte-wise chunks, all three-chunk splits for short streams and random
-multi-chunk splits (5227 split sessions; the deflate test stream is one byte
-longer at the level-3 default, adding 40 exhaustive splits compared with the
-round-3 level-6 stream) and requires identical events, state and auto-reply
-bytes; the same sessions are replayed through `recv-bytes` (caller-owned
-mutable `bytes` handle, in-place unmask) and cached replies.
-`tests/fuzz_test.py` runs 600 random byte streams (plus a matching `recv-bytes`
-pass), 1200 mutated valid frames, 300 mutated streams under option
-variations, 150 valid random frame sequences and 80 random fragmented messages,
-checking state, UTF-8 validity of text events, event ordering and well-formed
-server frames. `tests/logic_test.anl` exercises the AnLang API directly (UTF-8
-state machine, masking variants including in-place `bytes` APIs and short
-edge lengths, framing, handshake, connection state, errors, split feeding,
-deflate default/explicit levels and context takeover, direct/fallback
-reusable-buffer spans, `ws_conn_apply_handshake`, limits).
+multi-chunk splits (5227 split sessions) and requires identical events, state
+and auto-reply bytes; the same sessions are replayed through `recv-bytes`.
+`tests/fuzz_test.py` runs random/mutated/valid streams (9 checks, 2930
+streams). `tests/logic_test.anl` exercises the AnLang API directly, including
+streaming send, streaming inflate/send chunks, CSPRNG keys/mask override,
+pause/resume and close timeout.
 
 ## 7. Known limitations and non-goals
 
-- No sockets, TCP/TLS, HTTP server, event loop, timers, threads or
-  `permessage-deflate` extension negotiation beyond the `permessage-deflate`
-  extension itself (no `x-webkit-deflate-frame`).
+- No sockets, TCP/TLS, HTTP server, event loop or timers (the library is
+  sans-IO; close deadlines are advanced by the host via `anws_conn_tick` /
+  `ws_conn_timeout_close`). Only the `permessage-deflate` extension is
+  implemented (no `x-webkit-deflate-frame` or other extensions).
 - Handshake parsing is HTTP/1.1 only; HTTP/2 extended CONNECT and proxy
   handshakes are out of scope. Request bodies/extra pipelined HTTP bytes after
   the header block are not interpreted (the handshake result reports
   `header_len`).
 - The header parser requires `Host` (HTTP/1.1) and rejects obs-fold and bare
   LF; it does not accept HTTP/1.0 upgrades.
-- Extension negotiation accepts only one `permessage-deflate` offer/response
-  and does not implement extension parameters for other extensions.
-- Incoming compressed messages are inflated only when the final fragment
-  arrives (fragments are accumulated first); this preserves the
-  `max_message` bound but does not stream-inflate incrementally.
-- Window bits 8 negotiates but is clamped to 9 by zlib.
-- Client mask keys are deterministic from `mask_seed` for testability; a real
-  client should provide a CSPRNG seed per connection.
+- Window bits 8 is rejected in permessage-deflate negotiation (and by C ABI
+  zlib/PMD constructors) because zlib raw streams require 9..15; direct
+  connection numeric options map 8 to 9. This is a documented deviation from
+  RFC 7692's 8..15 range.
+- Client mask keys default to CSPRNG (`RAND_bytes`); a nonzero `mask_seed` is
+  an explicit reproducible test mode and must not be used in production.
 - The event queue pins payload strings until consumed; applications that never
-  call `ws_next_event` accumulate pins until `ws_conn_free`.
+  call `ws_next_event`/`anws_conn_poll_event` accumulate pins until free.
+- The connection layer owns event/outbox copies for API safety; the C ABI
+  connection benchmark is therefore slower per message than raw frame parse/
+  build (ratios are reported honestly in `docs/C_API.md`/`docs/BENCHMARKS.md`).
 - The FFI bridge relies on the current AnLang `bytes` handle layout
   `{data, len, cap}` (24 bytes) and does not grow those buffers. Binding
   regressions are caught by `ffi-check`/tests against the pinned toolchain.
-- Upstream Autobahn runner, Python `websockets` differential and the full
-  12.x/13.x 1000-message corpus were not run here (see §6).
+- The upstream Autobahn runner, Python `websockets` differential and real
+  loopback socket integration were not run; the full 12.x/13.x corpus is
+  covered by the wire-level port above. No WebSocket server/transport is
+  bundled.
 
 ## 8. C ABI coverage
 
 The C ABI shared library (`src/capi.anl`, `include/anwebsocket.h`,
-`docs/C_API.md`) exposes the frame-level protocol layer without changing the
-AnLang semantics:
+`docs/C_API.md`) exports 103 `anws_` symbols covering the frame-level API and
+the connection layer without changing AnLang semantics:
 
-- Incremental parsing uses `parse_frame` (roles, RSV1/non-minimal flags,
-  mask-direction, control-frame, reserved-opcode, non-minimal-length and
-  64-bit-MSB checks). The one-shot parser copies the call bytes and the
-  unmasked payload into an owned result handle; the reusable
-  `anws_ctx_new/feed/step` context copies each feed once into a reusable
-  pending buffer and copies/unmasks each payload into a reusable payload
-  buffer with no steady-state per-frame allocation. `max_frame_size` is
-  enforced when the complete frame header (including any mask key) is
-  available, matching `parse_frame`; tests feed only an oversized header to
-  verify the error precedes payload delivery. Reusable-context tests cover
-  byte-wise feeds, multi-frame consumed accounting, every-cut split
-  invariance, sticky errors and reset.
-- Frame building uses the RFC 6455 minimal-length/minimal-rule header logic
-  and masking semantics validated against `encode_frame`/`conn_encode_frame`:
-  `anws_build_frame` writes the header directly into the caller buffer, views
-  the payload zero-copy and applies the mask with the bytes-handle SIMD XOR
-  pattern helper (no temporary allocations); tests compare built bytes with
-  `wslib.frame` and the CLI output for masked/unmasked frames, RSV bits,
-  lengths 0..70000 and an unaligned output/payload/key matrix.
-- `anws_mask_inplace` uses the raw-pointer word-XOR path in `src/mask.anl` and
-  is cross-checked against the Python reference for zero/arbitrary keys,
-  lengths 0..1000 and key-cycle offsets on unaligned buffers.
-- `anws_utf8_validate`/`_ex` and `anws_utf8_ctx_validate`/`_ex` use
-  `utf8val.feed_bytes` (strict RFC 3629 with `bad_off` reporting) over a
-  zero-copy view of caller memory and are checked against the `UTF8_VECTORS`
-  corpus and SIMD-block boundary cases.
-- `anws_close_parse`/`_build` use `parse_close_payload`/`encode_close_payload`
-  (empty/1-byte payload rules, valid/invalid close codes, UTF-8 reason,
-  code-0 empty build).
-- `anws_deflate_ctx_*`/`anws_inflate_ctx_*` and `anws_pmd_*` wrap the same
-  zlib raw streams (`Z_SYNC_FLUSH`, 00 00 ff ff strip/append, context
-  takeover/no-context-takeover, bounded inflate); tests decode C ABI streams
-  with an independent Python zlib object and compare compressed frames with
-  the existing CLI connection compression path.
-- `tests/capi_smoke.py` (736 checks, including 181 ported Autobahn/vector
-  cases, reusable parser/UTF-8 context coverage and every-single-cut split
-  invariance) and `tests/capi_c_smoke.c` (101 checks) pass. The C ABI is
-  frame-level only: handshake and connection state machine APIs remain
-  AnLang-only; parser feeds copy input into parser/context buffers, while
-  UTF-8 validation and frame building read caller buffers directly as
-  documented. Zero-copy views rely on the documented `{data, len, cap}` bytes
-  handle layout.
+- Frame parser (one-shot and reusable context), frame builder, in-place mask,
+  UTF-8 validators, close helpers, raw zlib/PMD contexts and external-zlib
+  checks as previously documented.
+- Connection layer: CSPRNG (`anws_random_bytes`, `anws_client_key_generate`),
+  server/client handshake parse/generate and validation
+  (`anws_handshake_*`, `anws_hs_*`, explicit multi-offer list, subprotocol
+  preference, 101/error responses, unoffered-parameter rejection), per-connection
+  options, event polling, automatic ping-pong/close, fragmentation/reassembly,
+  message-level UTF-8, pause/resume, close timeout tick, mask-key injection and
+  streaming send (`anws_conn_send_begin/write/end`, `ANWS_RC_AGAIN`
+  backpressure).
+- Streaming raw compression chunks (`anws_deflate_ctx_compress_chunk`,
+  `anws_inflate_ctx_decompress_chunk`) and incremental compressed messages in
+  the connection layer (partial fragment events before the final frame).
+- `tests/capi_smoke.py` (**953 checks**, including 181 ported
+  Autobahn/vector cases, connection-layer handshake/events/streaming/pmd and
+  incremental-inflate regressions) and `tests/capi_c_smoke.c` (**145 checks**)
+  pass, covering C11 header/ABI usage, error codes, ownership/two-phase copies
+  and end-to-end client/server handshake + streaming compressed echo.
+- `include/anwebsocket.h` remains backward compatible with the previous frame
+  API symbols and signatures; new symbols use the `anws_` prefix and existing
+  callers compile unchanged.
+
+Zero-copy views rely on the documented `{data, len, cap}` bytes handle layout.
+The shared library remains single-threaded per handle; see `docs/C_API.md` for
+runtime threading/isolation notes.

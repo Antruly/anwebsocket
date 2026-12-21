@@ -9,7 +9,7 @@ Commits; while pre-1.0, releases increment the minor version.
 ### Added
 
 - C ABI shared library (`make lib` -> `build/libanwebsocket.so`;
-  `include/anwebsocket.h`, `src/capi.anl`) exporting 62 `anws_` symbols:
+  `include/anwebsocket.h`, `src/capi.anl`) exporting the initial 62 `anws_` symbols (extended to 103 below):
   incremental frame parser handles (`anws_parser_new/new_ex/free/reset/execute/
   take_result/error/max_frame_size`) with role/RSV1/non-minimal flags and
   header-time `max_frame_size` checks, opaque result handles
@@ -24,10 +24,10 @@ Commits; while pre-1.0, releases increment the minor version.
   extension_header`). `scripts/build_lib.sh` emits LLVM IR with
   `anlangc ffi-emit-llvm`, links a PIC/hidden FFI bridge object and the static
   AnLang runtime; `ldd` depends on libc/libm/libz/libcrypto. Added
-  `tests/capi_smoke.py` (736 checks; includes reusable parser/UTF-8 context
+  `tests/capi_smoke.py` (736 checks at that stage; now 953; includes reusable parser/UTF-8 context
   coverage, 181 ported Autobahn/vector cases, split invariance, buffer
   semantics and external-zlib compression checks),
-  `tests/capi_c_smoke.c` (101 checks), `make lib`, `make capi-smoke`,
+  `tests/capi_c_smoke.c` (101 checks at that stage; now 145), `make lib`, `make capi-smoke`,
   `make capi-test`, and `make bench-capi` (`tests/bench/bench_capi.cpp`/`.py`)
   comparing one-shot and reusable-context C ABI lanes with libuvcpp's parser,
   uWebSockets UTF-8 validation and direct zlib (a C ABI microbenchmark, not an
@@ -70,14 +70,55 @@ Commits; while pre-1.0, releases increment the minor version.
   window-bit negotiation, empty-message handling and bounded inflation.
 - Small C bridge (`ffi/`) for OpenSSL SHA-1 and zlib raw streams; no
   hand-written hash or deflate implementation.
-- Test suites: AnLang `logic_test`, RFC/handshake/UTF-8 vectors (161 checks),
-  ported Autobahn 1.x–10.x vectors (115 named cases, 160 assertions),
+- Test suites: AnLang `logic_test`, RFC/handshake/UTF-8 vectors (now 165 checks),
+  ported Autobahn 1.x–10.x vectors (now 32 groups, 177 assertions),
   compression tests (13 checks, including an external system/Python zlib
   decode of default-level frames), split-invariance (5227 split sessions plus
   a matching `recv-bytes` sweep, 20 checks), fuzz properties (2930 streams, 9
   checks) and a line-oriented test CLI.
 - Benchmark harnesses for uWebSockets `WebSocketProtocol.h` (C++), anwebsocket
   `--cpu native` and `--cpu baseline`, plus the alternating 3×15 driver and
+  `docs/BENCHMARKS.md`.
+
+- Full-feature protocol layer: CSPRNG (`crypto.random_bytes`, `client_key`,
+  random client mask keys via OpenSSL `RAND_bytes`; deterministic `mask_seed`
+  or injected mask keys remain available for tests); multiple
+  permessage-deflate offers with first-valid selection and server subprotocol
+  preference lists; explicit raw client offer lists validated against
+  responses; incremental/streaming compressed inflate per fragment (with
+  incremental UTF-8 and bounded output); streaming send
+  (`ws_send_begin`/`ws_send_write`/`ws_send_end`); raw streaming deflate/
+  inflate chunk APIs (`deflate_stream_into`, `inflate_stream_into`,
+  `anws_deflate_ctx_compress_chunk`, `anws_inflate_ctx_decompress_chunk`);
+  pause/resume and close-timeout hook (`ws_conn_set_paused`,
+  `ws_conn_timeout_close`). Window bits 8 offers/responses and zlib/PMD
+  constructors are rejected (9..15 required); direct connection options map
+  8→9.
+- C ABI connection layer (`include/anwebsocket.h`, `src/capi.anl`), expanding
+  the shared library from 62 to 103 `anws_` symbols while keeping the existing
+  frame API compatible: CSPRNG keys and key generation, server/client
+  handshake parse/generate/validation (`anws_handshake_*`, `anws_hs_*`),
+  connection handles with options/events/outbox/streaming send/pause/resume/
+  close timeout/mask-key injection/auto ping-pong/close, streaming compression
+  chunks, and C11/ctypes tests (`tests/capi_smoke.py` 953 checks,
+  `tests/capi_c_smoke.c` 145 checks). Documented in `docs/C_API.md` with
+  ownership, lifetimes, error codes and limitations.
+- Complete Autobahn compression coverage: `tests/autobahn_matrix.py` ports all
+  5 testdata datasets × 18 `MSG_SIZES` (12.x, 90 cases) and 7 negotiation
+  groups × 18 sizes (13.x, 126 cases), 216 cases / 216,000 messages, using the
+  C ABI connection layer and external zlib client; each case runs in a fresh
+  forked child under a memory limit (full run: 216 passed, 0 failed, peak
+  child RSS ~0.78 GiB, no OOM). `tests/autobahn_test.py` adds 7.13.1–7.13.2
+  undefined close codes and 9.7/9.8/9.9 scale/latency/stream cases (177
+  assertions, 32 groups). Upstream Python Autobahn runner remains unavailable
+  and is not claimed; coverage is wire-level porting.
+- Full-feature same-source C ABI benchmark lanes: handshake server/client,
+  connection text echo, fragmented reassembly, auto ping/pong, close
+  handshake, compressed connection echo context-takeover vs no-takeover and
+  streaming send vs one-shot, alongside the existing libuvcpp/uWS/zlib
+  reference lanes. `tests/bench/bench_capi.py` runs 3 passes × 9 rounds with
+  host load, median/min, Callgrind Ir and per-lane verdicts; results and
+  honest feature-overhead ratios are recorded in `docs/C_API.md` and
   `docs/BENCHMARKS.md`.
 
 ### Changed
@@ -143,3 +184,17 @@ Commits; while pre-1.0, releases increment the minor version.
 - Benchmark driver adds `BENCH_CPU` core selection, `BENCH_INDEX` single
   workload runs and peak-RSS measurement; the uWS mask/echo/fragment harnesses
   use rings and runtime buffers as documented in `docs/BENCHMARKS.md`.
+- Connection pending frames now live in a reusable mutable bytes buffer
+  (append in place, trim consumed prefix) instead of being re-concatenated as
+  strings each receive; this removes quadratic memory/time on chopped large
+  frames (Autobahn 9.5 1 MiB in 256-byte chops now completes at ~44 MB peak
+  RSS instead of exhausting the 4 GiB cgroup).
+- Client extension parsing with an explicit raw offer list validates response
+  parameters against the offers themselves and no longer requires the generic
+  `ClientOptions` no-context/window fields to be populated.
+- Documentation (`docs/COMPLIANCE.md`, `docs/C_API.md`, `docs/BENCHMARKS.md`,
+  `README.md`, `README.zh-CN.md`, this changelog) updated for the full
+  Autobahn 12.x/13.x coverage, streaming compression/send, CSPRNG, connection
+  C ABI, corrected window-bits-8 policy and measured benchmark results;
+  removed stale "upstream inflated only at final fragment", "single offer"
+  and "frame-level-only C ABI" statements.

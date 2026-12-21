@@ -39,10 +39,11 @@ src/
   conn.anl       connection state machine, event queue, send/receive API
   capi.anl       C ABI shared library wrapper (anws_ parser/result/helpers)
   main.anl       line-oriented test/diagnostic CLI
+  capi.anl       C ABI shared library wrapper (frames, handshakes, connection layer)
 include/         anwebsocket.h (C11/C++ public header)
-ffi/             OpenSSL SHA-1 + zlib bridge and .anlbind/ABI bindings
+ffi/             OpenSSL SHA-1/RAND_bytes + zlib bridge and .anlbind/ABI bindings
 tests/           logic_test.anl, Python vector/Autobahn/compression/split/fuzz suites,
-                 capi_smoke.py and capi_c_smoke.c
+                 autobahn_matrix.py, capi_smoke.py and capi_c_smoke.c
 tests/bench/     uWS WebSocketProtocol harness, AnLang benchmark, C ABI microbenchmark
 docs/            COMPLIANCE.md, BENCHMARKS.md, C_API.md
 ```
@@ -57,6 +58,7 @@ defaults to the workspace snapshot and can be overridden:
 make check                 # ffi-check every source module and test
 make build                 # build/anwebsocket + build/logic_test (--cpu native)
 make test                  # logic + vectors + Autobahn port + compression + split + fuzz
+make autobahn-matrix       # full 12.x/13.x compression matrix (216 cases x 1000 msgs)
 make build-bench           # build/bench_uws, build/bench_anwebsocket(+_baseline)
 make bench                 # REPEATS=3 ROUNDS=15 alternating benchmark
 make lib                   # C ABI shared library build/libanwebsocket.so
@@ -128,7 +130,9 @@ ready-to-send `response` string.
   (only ws_conn_new ws_conn_apply_handshake ws_recv ws_recv_bytes
         ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
         ws_send_pong ws_send_close ws_send_text_frag ws_conn_append_frame
-        ws_flush ws_conn_free))
+        ws_send_begin ws_send_write ws_send_end ws_conn_set_mask_key
+        ws_conn_set_paused ws_conn_paused ws_conn_timeout_close ws_flush
+        ws_conn_free))
 (import "model.anl" (only ws_options options_default))
 
 (let opts (make ws_options
@@ -143,7 +147,7 @@ ready-to-send `response` string.
   (field client_max_window_bits (const u32 15))
   (field server_max_window_bits (const u32 15))
   (field auto_fragment_size (const u64 0))
-  (field mask_seed (const u32 1))
+  (field mask_seed (const u32 0))   ;; 0 = OpenSSL RAND_bytes CSPRNG
   (field validate_utf8 (const bool true))))
 (let h (call ws_conn_new (const u32 0) opts))  ;; 0 = server, 1 = client
 
@@ -163,6 +167,11 @@ ready-to-send `response` string.
 (let bin  (call ws_send_binary h payload))
 (let close_frame (call ws_send_close h (const u32 1000) "bye"))
 
+;; Incremental streaming send (arbitrary chunks, optional compression/fragments):
+(call ws_send_begin h (const u32 1))
+(let f1 (call ws_send_write h "part one"))
+(let f2 (call ws_send_end h))
+
 ;; Auto pong/close replies queued while receiving:
 (let replies (call ws_flush h))
 (call ws_conn_free h)
@@ -171,7 +180,12 @@ ready-to-send `response` string.
 `ws_conn_apply_handshake(h, hs)` copies negotiated permessage-deflate
 parameters (enabled flag, no-context flags, window bits) from a handshake
 result into a connection created with `ws_options`; `ws_conn_new` already maps
-the option fields by role, so either path is valid.
+the option fields by role, so either path is valid. Incoming compressed
+messages are inflated incrementally per fragment (with incremental UTF-8
+validation and bounded output); `ws_conn_set_paused`/`ws_conn_paused` implement
+pause/resume and `ws_conn_timeout_close` is the sans-IO close-timeout hook.
+Client masking uses a fresh CSPRNG key per frame when `mask_seed == 0`; a
+nonzero seed or `ws_conn_set_mask_key` is for reproducible tests/caller keys.
 
 ### Events, state and errors
 
@@ -237,7 +251,7 @@ These modules are usable directly:
 [`include/anwebsocket.h`](include/anwebsocket.h). `scripts/build_lib.sh` emits
 LLVM IR with `anlangc ffi-emit-llvm`, compiles the PIC/hidden FFI bridge
 object and links the AnLang runtime statically; `ldd` depends only on libc,
-libm, libz and libcrypto. All 62 exported symbols use the `anws_` prefix and
+libm, libz and libcrypto. All 103 exported symbols use the `anws_` prefix and
 cover:
 
 - incremental frame parsing (`anws_parser_new/new_ex/free/reset/execute/
@@ -258,11 +272,18 @@ cover:
 - strict zero-copy UTF-8 validation (`anws_utf8_validate`/`_ex` with error
   offset, plus reusable `anws_utf8_ctx_new/free/validate/validate_ex`) and
   close payload parse/build (`anws_close_parse`/`anws_close_build`);
-- zlib context APIs (`anws_deflate_ctx_*`, `anws_inflate_ctx_*`) and
-  permessage-deflate helpers (`anws_pmd_new/free/compress/decompress/
-  output_len/output_ptr/extension_header`) with direction-aware context
-  takeover/no-context takeover, 64 MiB default inflate bound and 512 MiB
-  zlib message limit.
+- zlib context APIs (`anws_deflate_ctx_*`, `anws_inflate_ctx_*`) including
+  streaming chunks, and permessage-deflate helpers (`anws_pmd_new/free/
+  compress/decompress/output_len/output_ptr/extension_header`) with
+  direction-aware context takeover/no-context takeover, 64 MiB default inflate
+  bound and 512 MiB zlib message limit;
+- CSPRNG keys (`anws_random_bytes`, `anws_client_key_generate`), server/client
+  HTTP Upgrade handshake parsing/generation/validation (`anws_handshake_*`,
+  `anws_hs_*`, subprotocol preference, multiple permessage-deflate offers,
+  error responses and 101 verification) and the full connection layer
+  (`anws_conn_*`: events, reassembly, UTF-8 policy, auto ping-pong/close,
+  pause/resume, close timeout, CSPRNG or injected mask keys, streaming send
+  with `ANWS_RC_AGAIN` backpressure, streaming compressed inflate).
 
 Handles are single-threaded; the AnLang runtime keeps process-global
 allocation state without a lock, so synchronize calls externally or isolate
@@ -309,13 +330,14 @@ Latest local run (`make build` and the Python suites):
 | Suite | Result |
 | --- | --- |
 | `build/logic_test` | ok (AnLang API, UTF-8, mask variants, frame, handshake, conn, deflate, limits) |
-| `tests/vectors_test.py` | 161 passed, 0 failed |
-| `tests/autobahn_test.py` | 160 passed, 0 failed (115 named Autobahn 1.x–10.x cases ported) |
+| `tests/vectors_test.py` | 165 passed, 0 failed |
+| `tests/autobahn_test.py` | 177 passed, 0 failed (32 case groups incl. 7.13, 9.7–9.9; ported 1.x–10.x) |
+| `tests/autobahn_matrix.py` | 216 passed, 0 failed (216 cases / 216,000 messages; full 12.x/13.x matrices, forked per case under 3 GiB ulimit) |
 | `tests/compression_test.py` | 13 passed, 0 failed (RFC 7692, external zlib decode) |
 | `tests/split_test.py` | 20 passed, 0 failed (5227 split sessions plus recv-bytes sweep) |
 | `tests/fuzz_test.py` | 9 checks passed, 0 failed (2930 random/mutated/valid streams) |
-| `tests/capi_smoke.py` | 736 passed, 0 failed (C ABI via ctypes; reusable parser/UTF-8 contexts; 181 ported Autobahn/vector cases) |
-| `tests/capi_c_smoke.c` | 101 checks PASS (C11 link/ABI smoke) |
+| `tests/capi_smoke.py` | 953 passed, 0 failed (C ABI via ctypes; connection layer, reusable contexts, incremental inflate; 181 ported Autobahn/vector cases) |
+| `tests/capi_c_smoke.c` | 145 checks PASS (C11 link/ABI smoke incl. handshake/connection/streaming) |
 
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for RFC clause mapping, Autobahn
 coverage details, negotiation semantics and known limitations (including the
@@ -357,13 +379,18 @@ missing primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 A separate C ABI microbenchmark (`make bench-capi`) compares one-shot and
 reusable-context C calls through `libanwebsocket.so` with libuvcpp's own
-parser, uWebSockets UTF-8 validation and direct zlib. In the 3x9-round run on
-core 0, the reusable/fast lanes are 2.32x faster than libuvcpp for
-`frame_parse_small`, 5.72x for `frame_build_256`, 3.51x than uWebSockets for
-`text_utf8_1k` and 2.16x for `text_utf8_64k`; mask stays 7.5x/10.4x and
-`permessage_deflate_4k` is 0.97x wall time with direct zlib (95.5% of its Ir
-is zlib).
-See the full table, host load, Ir and copy semantics in
+parser, uWebSockets UTF-8 validation, direct zlib, and same-harness frame/
+alternate-mode references, including handshake, connection echo/fragmented/
+ping/close, compressed context-takeover vs no-takeover and streaming send.
+In the 3x9-round run on core 0 (host load ~7.8), the frame/reference lanes are
+2.33x libuvcpp for `frame_parse_small`, 5.52x for `frame_build_256`, 2.90x
+uWebSockets for `text_utf8_1k`, 2.17x for `text_utf8_64k`, 8.26x/10.00x for
+mask and 1.01x wall time for `permessage_deflate_4k` (zlib floor). Handshake
+lanes have no standalone uWS/libuvcpp reference and report absolute latency/
+Ir; connection-layer feature lanes do more work than raw frame parse/build
+(0.08x–0.26x their frame refs) and streaming send is 0.49x one-shot, listed
+honestly as feature overhead.
+See the full table, host load, Ir, connection ratios and copy semantics in
 [docs/C_API.md](docs/C_API.md).
 
 ## Contributing and licence

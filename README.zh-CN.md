@@ -54,6 +54,7 @@ docs/            COMPLIANCE.md、BENCHMARKS.md、C_API.md
 make check                 # 对所有源码模块与测试执行 ffi-check
 make build                 # build/anwebsocket + build/logic_test（--cpu native）
 make test                  # logic + vectors + Autobahn 移植 + 压缩 + split + fuzz
+make autobahn-matrix       # 完整 12.x/13.x 压缩矩阵（216 用例 x 1000 消息）
 make build-bench           # build/bench_uws、build/bench_anwebsocket(+_baseline)
 make bench                 # REPEATS=3 ROUNDS=15 交替基准
 make lib                   # C ABI 共享库 build/libanwebsocket.so
@@ -122,7 +123,9 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
   (only ws_conn_new ws_conn_apply_handshake ws_recv ws_recv_bytes
         ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
         ws_send_pong ws_send_close ws_send_text_frag ws_conn_append_frame
-        ws_flush ws_conn_free))
+        ws_send_begin ws_send_write ws_send_end ws_conn_set_mask_key
+        ws_conn_set_paused ws_conn_paused ws_conn_timeout_close ws_flush
+        ws_conn_free))
 (import "model.anl" (only ws_options options_default))
 
 (let opts (make ws_options
@@ -137,7 +140,7 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
   (field client_max_window_bits (const u32 15))
   (field server_max_window_bits (const u32 15))
   (field auto_fragment_size (const u64 0))
-  (field mask_seed (const u32 1))
+  (field mask_seed (const u32 0))   ;; 0 = OpenSSL RAND_bytes CSPRNG
   (field validate_utf8 (const bool true))))
 (let h (call ws_conn_new (const u32 0) opts))  ;; 0 服务端，1 客户端
 
@@ -155,6 +158,11 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 (let bin  (call ws_send_binary h payload))
 (let close_frame (call ws_send_close h (const u32 1000) "bye"))
 
+;; 增量流式发送（任意分块、可选压缩/自动分片）：
+(call ws_send_begin h (const u32 1))
+(let sf1 (call ws_send_write h "part one"))
+(let sf2 (call ws_send_end h))
+
 ;; 接收时自动排队的 pong/close 回复：
 (let replies (call ws_flush h))
 (call ws_conn_free h)
@@ -162,7 +170,11 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 
 `ws_conn_apply_handshake(h, hs)` 将握手结果中的 permessage-deflate 参数
 （启用标志、no-context 标志、窗口位数）应用到用 `ws_options` 创建的连接；
-`ws_conn_new` 本身也会按角色映射选项字段，两种方式均可。
+`ws_conn_new` 本身也会按角色映射选项字段，两种方式均可。收到的压缩消息按
+分片增量解压（同时增量校验 UTF-8 并限制输出）；`ws_conn_set_paused`/
+`ws_conn_paused` 支持暂停/恢复接收，`ws_conn_timeout_close` 是 sans-IO 的
+close 超时钩子。`mask_seed == 0` 时客户端逐帧使用 OpenSSL `RAND_bytes`
+CSPRNG 掩码键；非零 seed 或 `ws_conn_set_mask_key` 用于可复现测试/调用方注入。
 
 ### 事件、状态与错误
 
@@ -216,13 +228,18 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 ### C ABI 共享库
 
 `make lib` 由 `src/capi.anl` 与 `include/anwebsocket.h` 构建
-`build/libanwebsocket.so`，导出 62 个 `anws_` 前缀符号：一次性解析器/结果句柄、
+`build/libanwebsocket.so`，导出 103 个 `anws_` 前缀符号：一次性解析器/结果句柄、
 可复用解析器上下文（`anws_ctx_new/new_ex/free/reset/feed/step/info/
 payload_ptr/payload_copy/mask_key`，复用待处理/载荷缓冲，稳态逐帧零分配，
 `anws_frame_info` 快照，头完整时检查 `max_frame_size`）、零分配帧构建
 `anws_build_frame`、零拷贝 `anws_mask_inplace`、零拷贝 SIMD UTF-8 校验
 （`anws_utf8_validate/_ex` 与 `anws_utf8_ctx_*`）、close 载荷辅助、原始
-deflate/inflate 与 permessage-deflate 上下文。句柄均为单线程对象；解析器
+deflate/inflate（含流式分块）与 permessage-deflate 上下文；CSPRNG 密钥
+（`anws_random_bytes`/`anws_client_key_generate`）、服务端/客户端 HTTP Upgrade
+握手解析与校验（子协议优先级、多 permessage-deflate offer、错误响应）、完整连接层
+（`anws_conn_*`：事件、分片重组、UTF-8、自动 ping-pong/close、pause/resume、
+close 超时、CSPRNG/注入掩码键、流式发送与 `ANWS_RC_AGAIN` 背压、流式压缩解压）。
+句柄均为单线程对象；解析器
 `feed`/一次性 `execute` 会拷贝输入，UTF-8/构建/掩码直接访问调用方缓冲，上下文
 载荷指针在下次 feed/step/reset/free 前有效。API 细节、所有权、线程隔离、
 libuvcpp 适配与微基准见 [docs/C_API.md](docs/C_API.md)。
@@ -261,13 +278,14 @@ free <slot>
 | 套件 | 结果 |
 | --- | --- |
 | `build/logic_test` | 通过（AnLang API、UTF-8、掩码变体、帧、握手、连接、压缩、限制） |
-| `tests/vectors_test.py` | 161 通过，0 失败 |
-| `tests/autobahn_test.py` | 160 通过，0 失败（移植 115 个 Autobahn 1.x–10.x 具名用例） |
+| `tests/vectors_test.py` | 165 通过，0 失败 |
+| `tests/autobahn_test.py` | 177 通过，0 失败（32 个用例组，含 7.13、9.7–9.9；移植 1.x–10.x） |
+| `tests/autobahn_matrix.py` | 216 通过，0 失败（216 用例 / 216,000 消息；完整 12.x/13.x 矩阵，按用例 fork，3 GiB ulimit） |
 | `tests/compression_test.py` | 13 通过，0 失败（RFC 7692，含外部 zlib 解码校验） |
 | `tests/split_test.py` | 20 通过，0 失败（5227 个切分会话及 recv-bytes 对照） |
 | `tests/fuzz_test.py` | 9 项检查通过，0 失败（2930 条随机/变异/合法流） |
-| `tests/capi_smoke.py` | 736 通过，0 失败（ctypes 调 C ABI；含可复用解析/UTF-8 上下文与 181 个移植 Autobahn/向量用例） |
-| `tests/capi_c_smoke.c` | 101 项检查通过（C11 链接/ABI smoke） |
+| `tests/capi_smoke.py` | 953 通过，0 失败（ctypes 调 C ABI；连接层、可复用上下文、增量解压与 181 个移植用例） |
+| `tests/capi_c_smoke.c` | 145 项检查通过（C11 链接/ABI smoke，含握手/连接/流式发送） |
 
 RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（包括未运行上游
 Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
@@ -301,11 +319,15 @@ C AVX2 参考中位数并接近其最小样本，在该硬件上不可达。第�
 RSS 均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 另有独立的 C ABI 微基准（`make bench-capi`），对比一次性与可复用上下文
-C 调用、libuvcpp 自有解析器、uWebSockets UTF-8 校验和直接 zlib。3×9 轮核心 0
-绑核结果中，可复用/快路径相对参考为：`frame_parse_small` 2.32×、
-`frame_build_256` 5.72×、`text_utf8_1k` 3.51×、`text_utf8_64k` 2.16×；掩码保持
-7.5×/10.4×；`permessage_deflate_4k` 为 0.97×（Ir 的 95.5% 为 zlib 本身）。
-完整表格、宿主负载、Ir 与拷贝口径见 [docs/C_API.md](docs/C_API.md)。
+C 调用、libuvcpp 自有解析器、uWebSockets UTF-8 校验、直接 zlib，以及同源帧层/
+模式参考，并新增握手、连接层 echo/分片/ping/close、压缩 takeover vs no-takeover
+与流式发送负载。3×9 轮核心 0 绑核结果（宿主负载约 7.8）：帧层相对参考为
+`frame_parse_small` 2.33×、`frame_build_256` 5.52×、`text_utf8_1k` 2.90×、
+`text_utf8_64k` 2.17×，掩码 8.26×/10.00×，`permessage_deflate_4k` 1.01×
+（zlib 物理地板）。握手没有独立 uWS/libuvcpp 参考，报告绝对延迟/Ir；连接层
+功能负载比原始帧解析/构建多做大量工作（相对帧参考 0.08×–0.26×），流式发送
+为一次性发送的 0.49×，均如实列为功能开销。完整表格、宿主负载、Ir、连接层
+比值与拷贝口径见 [docs/C_API.md](docs/C_API.md)。
 
 ## 贡献与许可
 

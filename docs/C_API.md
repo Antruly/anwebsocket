@@ -2,12 +2,12 @@
 
 anwebsocket ships a C ABI shared library (`build/libanwebsocket.so`) for C,
 C++, Python and other runtimes that need RFC 6455 frame parsing/building,
-masking, UTF-8 validation, close payload helpers and RFC 7692
-permessage-deflate message compression without embedding the AnLang
-toolchain. The wrapper lives in [`src/capi.anl`](../src/capi.anl)
-(`(module anwebsocket.capi)`); public declarations are in
-[`include/anwebsocket.h`](../include/anwebsocket.h). All 62 exported symbols
-use the `anws_` prefix.
+masking, UTF-8 validation, close payload helpers, RFC 7692 permessage-deflate
+compression, HTTP Upgrade handshakes and the full connection state machine
+without embedding the AnLang toolchain. The wrapper lives in
+[`src/capi.anl`](../src/capi.anl) (`(module anwebsocket.capi)`); public
+declarations are in [`include/anwebsocket.h`](../include/anwebsocket.h). All
+103 exported symbols use the `anws_` prefix.
 
 Scope: Linux ELF x86-64 (System V ABI), 64-bit `size_t`/`uint64_t`. The parser
 and reusable parser context use the same `parse_frame` validation as the
@@ -16,9 +16,13 @@ buffer and copies/masks the payload without temporary allocations (`bytes` view
 helpers, cross-checked byte-for-byte against `wslib.frame` and the CLI
 encoder); UTF-8 validation runs `utf8val`'s strict SIMD validator over a
 zero-copy view of the caller buffer; close-payload and compression helpers wrap
-`parse_close_payload`/`encode_close_payload` and `deflate.anl`/the bridge. The
-layer adds opaque handles, caller-buffer copies where documented and error
-names. It performs no socket, TCP, event-loop or server work.
+`parse_close_payload`/`encode_close_payload`, `deflate.anl`/the bridge,
+`handshake.anl` (Upgrade request/response, subprotocols, permessage-deflate
+negotiation) and `conn.anl` (messages/fragments/UTF-8/auto ping-pong/close,
+streaming send, pause/resume and close-timeout tick). The layer adds opaque
+handles, caller-buffer copies where documented and error names. It performs
+no socket, TCP, event-loop or server work; the host moves outbox bytes to its
+transport and feeds received bytes back.
 
 ## Build and link
 
@@ -50,7 +54,7 @@ bridge, so the script:
 
 `RUNTIME_LIB` can override the runtime archive probe (next to `anlangc`,
 `build/libanlangrt.a`, or the workspace compiler build). The bridge symbols are
-hidden; `nm -D --defined-only build/libanwebsocket.so` lists only the 62
+hidden; `nm -D --defined-only build/libanwebsocket.so` lists only the 103
 `anws_*` ABI functions and `ldd` depends on `libc.so.6`, `libm.so.6`,
 `libz.so.1` and `libcrypto.so.3` (the AnLang runtime is linked statically).
 
@@ -102,6 +106,18 @@ not be used concurrently from multiple threads.
   until the next compress/decompress call on the same context or its free; a
   0-length output returns `NULL`. `anws_pmd_free`/`*_ctx_free` are no-ops for
   `<= 0`.
+- `anws_hs` (handshake result) owns string fields (response, target, origin,
+  key, accept, protocol, extensions) and is released with `anws_hs_free`.
+  Accessors return copied/carrier-owned data; `anws_hs_copy` uses the
+  two-phase buffer contract. It is single-threaded; `anws_hs_free` is a no-op
+  for `<= 0` or an already-freed handle.
+- `anws_conn` owns the protocol state machine, event queue, outbox, pending
+  input buffer, message reassembly buffer, zlib streams and two reusable event
+  payload/reason buffers. `anws_conn_poll_event` returns pointers valid until
+  the next poll or `anws_conn_free` (NULL when the length is 0).
+  `anws_conn_out_read` drains the outbox; `anws_conn_free` releases
+  everything and is a no-op for `<= 0` or already-freed handles. A connection
+  is single-threaded like every other handle.
 - C input buffers are never retained after a call returns; the caller may
   immediately reuse or free them. Output bytes are copied into caller buffers
   except for the explicit pointer accessors above.
@@ -112,7 +128,8 @@ not be used concurrently from multiple threads.
 ### Caller-buffer copy contract
 
 `anws_result_payload_copy`, `anws_close_parse` (reason),
-`anws_close_build`, `anws_error_name` and `anws_pmd_extension_header` use the
+`anws_close_build`, `anws_error_name`, `anws_pmd_extension_header`,
+`anws_hs_copy`, `anws_client_key_generate` and `anws_conn_out_read` use the
 same two-phase semantics as the anhttp1/anjson C ABIs:
 
 1. `out_len` must be non-NULL (or `reason_len` for `anws_close_parse`); it
@@ -146,6 +163,7 @@ Operation return codes (`anws_rc`):
 | -2 | `ANWS_RC_NO_MEMORY` | allocation failure |
 | -3 | `ANWS_RC_BUFFER_TOO_SMALL` | `cap` too small; required length reported |
 | -4 | `ANWS_RC_DEFLATE` | zlib compress/decompress error or `max_out` exceeded |
+| -5 | `ANWS_RC_AGAIN` | outbox backpressure in `anws_conn_send_write`; drain and retry |
 
 Protocol error identifiers (`anws_error`, same values as `model.anl` `err_*`):
 `0 none`, `1 protocol`, `2 invalid UTF-8`, `3 frame too big`, `4 message too
@@ -412,9 +430,10 @@ uint64_t anws_inflate_ctx_output_len(anws_ctx ctx);
 const uint8_t *anws_inflate_ctx_output_ptr(anws_ctx ctx);
 ```
 
-These wrap `deflate.anl`/the zlib bridge directly. Deflate window bits are
-clamped by the bridge to 9..15 (window bits 8 negotiates but is effectively
-9); `level` outside 0..9 maps to the library default level 3. Compress runs
+These wrap `deflate.anl`/the zlib bridge directly. Window bits must be 9..15
+(`anws_deflate_ctx_new`/`anws_inflate_ctx_new` return 0 otherwise; zlib raw
+streams cannot honor an 8-bit window); `level` outside 0..9 maps to the
+library default level 3. Compress runs
 `Z_SYNC_FLUSH`, then strips the trailing `00 00 ff ff` (RFC 7692 §7.2.3.4);
 decompress appends `00 00 ff ff` before `Z_SYNC_FLUSH` inflate. Inputs are
 copied into context staging buffers; output stays in the context and is
@@ -449,9 +468,9 @@ rules: `client_*`/`server_*` describe the two sides; `is_server` selects own vs
 peer window bits and no-context flags. Compression uses the own-side window
 bits; decompression uses the peer-side window bits. A no-context flag on the
 relevant side recreates that direction's zlib stream for each message;
-otherwise streams persist across messages. Window bits must be 8..15
-(`anws_pmd_new` returns 0 otherwise; 8 is clamped to 9 by zlib); level outside
-0..9 uses the default level 3. Compression strips the sync-flush tail;
+otherwise streams persist across messages. Window bits must be 9..15
+(`anws_pmd_new` returns 0 otherwise; negotiation rejects window-bits 8
+offers/responses); level outside 0..9 uses the default level 3. Compression strips the sync-flush tail;
 decompression appends it and bounds output by `max_out` (0 = 64 MiB).
 
 The output buffer is owned by the context and exposed by
@@ -462,6 +481,152 @@ the last output length is 0). `anws_pmd_extension_header` builds the
 `permessage-deflate`, then `; client_no_context_takeover`,
 `; server_no_context_takeover` (when flags are set), then
 `; client_max_window_bits=N` / `; server_max_window_bits=N` when not 15.
+
+## CSPRNG and handshakes
+
+```c
+int64_t anws_random_bytes(uint8_t *out, size_t len);
+int64_t anws_client_key_generate(uint8_t *out, size_t cap, size_t *out_len);
+
+typedef int64_t anws_hs;
+anws_hs anws_handshake_server(const uint8_t *request, size_t request_len,
+                              const anws_server_options *opts);
+anws_hs anws_handshake_client_request(const uint8_t *key, size_t key_len,
+                                      const anws_client_options *opts);
+anws_hs anws_handshake_client_parse(const uint8_t *response, size_t response_len,
+                                    const uint8_t *key, size_t key_len,
+                                    const anws_client_options *opts);
+void anws_hs_free(anws_hs hs);
+int64_t anws_hs_ok(anws_hs hs);
+int64_t anws_hs_error(anws_hs hs);
+int64_t anws_hs_http_status(anws_hs hs);
+int64_t anws_hs_deflate(anws_hs hs);
+int64_t anws_hs_server_no_context_takeover(anws_hs hs);
+int64_t anws_hs_client_no_context_takeover(anws_hs hs);
+int64_t anws_hs_server_max_window_bits(anws_hs hs);
+int64_t anws_hs_client_max_window_bits(anws_hs hs);
+int64_t anws_hs_header_len(anws_hs hs);
+int64_t anws_hs_copy(anws_hs hs, uint32_t field, uint8_t *out, size_t cap,
+                     size_t *out_len);
+```
+
+`anws_random_bytes` fills caller memory from OpenSSL `RAND_bytes`; it returns
+0 on success and `ANWS_RC_INVALID_ARGUMENT` on null/oversized input or RNG
+failure. `anws_client_key_generate` produces a fresh 24-character Base64
+RFC 6455 key (16 random bytes). `anws_handshake_client_request` with
+`key == NULL && key_len == 0` also generates a fresh CSPRNG key; pass an
+explicit key to reproduce a request.
+
+Options structs use fixed documented offsets (see the header): zero-initialize
+and/or use the inline `anws_*_options_default()` helpers. Server options carry
+`max_header_bytes`, a comma-separated `subprotocols` preference list,
+`enable_deflate`, `no_context_takeover` and optional window bounds. Client
+options carry `host`, `target`, optional `origin`, offered subprotocol list,
+the permessage-deflate offer flags/window bits, and an optional raw
+`extensions` offer list (comma-separated offers) which takes precedence and is
+matched by `anws_handshake_client_parse`. The server selects the first
+preference that the client offered; a response with more than one extension,
+an unoffered parameter, an invalid accept/subprotocol or a non-101 status fails
+with `anws_hs_ok() == 0` and an `anws_hs_error()` code. `anws_hs_copy` fields
+are `ANWS_HS_FIELD_RESPONSE(0)`, `TARGET(1)`, `ORIGIN(2)`, `KEY(3)`,
+`ACCEPT(4)`, `PROTOCOL(5)`, `EXTENSIONS(6)`; `anws_hs_header_len` reports the
+HTTP header byte count consumed.
+
+## Connection layer
+
+```c
+typedef int64_t anws_conn;
+anws_conn anws_conn_new(const anws_conn_options *opts);
+void anws_conn_free(anws_conn conn);
+int64_t anws_conn_apply_handshake(anws_conn conn, anws_hs hs);
+int64_t anws_conn_state(anws_conn conn);          /* 0 open, 1 close_sent, 2 closed, 3 failed */
+int64_t anws_conn_feed(anws_conn conn, const uint8_t *data, size_t len,
+                       size_t *out_consumed);
+int64_t anws_conn_has_event(anws_conn conn);
+int64_t anws_conn_poll_event(anws_conn conn, anws_event *out);
+uint64_t anws_conn_out_len(anws_conn conn);
+int64_t anws_conn_out_read(anws_conn conn, uint8_t *out, size_t cap,
+                           size_t *out_len);
+int64_t anws_conn_send_text(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_binary(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_ping(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_pong(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_close(anws_conn conn, uint32_t code,
+                             const uint8_t *reason, size_t reason_len);
+int64_t anws_conn_send_close_ex(anws_conn conn, uint32_t code,
+                                const uint8_t *reason, size_t reason_len,
+                                uint64_t timeout_ms, uint64_t now_ms);
+int64_t anws_conn_tick(anws_conn conn, uint64_t now_ms);
+int64_t anws_conn_set_mask_key(anws_conn conn, const uint8_t key[4]);
+int64_t anws_conn_pause(anws_conn conn);
+int64_t anws_conn_resume(anws_conn conn);
+int64_t anws_conn_is_paused(anws_conn conn);
+int64_t anws_conn_send_begin(anws_conn conn, uint32_t opcode);
+int64_t anws_conn_send_write(anws_conn conn, const uint8_t *data, size_t len,
+                             size_t *out_consumed);
+int64_t anws_conn_send_end(anws_conn conn);
+```
+
+`anws_conn_options` flags are `ANWS_CONN_AUTO_PONG(1)`,
+`ANWS_CONN_AUTO_CLOSE(2)`, `ANWS_CONN_ALLOW_NON_MINIMAL(4)`,
+`ANWS_CONN_VALIDATE_UTF8(8)`, `ANWS_CONN_PERMESSAGE_DEFLATE(16)`,
+`ANWS_CONN_CLIENT_NO_CONTEXT(32)` and `ANWS_CONN_SERVER_NO_CONTEXT(64)`.
+`role` is `ANWS_ROLE_SERVER(0)` or `ANWS_ROLE_CLIENT(1)`; `max_frame` /
+`max_message` 0 select 16 MiB / 64 MiB; `auto_fragment_size` fragments
+outgoing frames; `close_timeout_ms` defaults to 5000. `mask_seed == 0`
+(the default) draws each client masking key from OpenSSL `RAND_bytes`
+production CSPRNG; a nonzero seed selects a reproducible test PRNG, and
+`anws_conn_set_mask_key` injects one explicit 4-byte key for the next client
+frame. `anws_conn_apply_handshake` applies negotiated permessage-deflate
+parameters (enabled/no-context/window bits); without it, set
+`ANWS_CONN_PERMESSAGE_DEFLATE` and the no-context flags in the options.
+
+- `anws_conn_feed` accepts arbitrary chunking, buffers incomplete frames
+  internally in a reusable mutable buffer and returns consumed bytes in
+  `*out_consumed` (0 when paused). Reassembly, UTF-8 validation across
+  fragments/partial frames, ping→pong/close replies and protocol-error state
+  transitions match the AnLang connection API.
+- Events (`anws_event.kind`): `1 message_start`, `2 fragment`,
+  `3 message_complete`, `4 ping`, `5 pong`, `6 close`, `7 error`; `opcode` is
+  the RFC opcode, `code` is the close code or `anws_error` code, `flags` bit 0
+  FIN and bit 1 compressed. `message_start`/`fragment`/`message_complete`
+  carry message payload; `close` carries `reason`; ping/pong carry payload.
+  Poll until `anws_conn_has_event() == 0`.
+- Outgoing frames accumulate in the connection outbox; read with
+  `anws_conn_out_read` using the two-phase copy contract. A too-small buffer
+  returns `ANWS_RC_BUFFER_TOO_SMALL` and leaves the outbox intact.
+- Streaming send: `anws_conn_send_begin(opcode 1 or 2)`,
+  `anws_conn_send_write` (chunks may be arbitrary; emits frames once the
+  pending fragment buffer exceeds `auto_fragment_size` or 16384 bytes,
+  appending them to the outbox) and `anws_conn_send_end` (final fragment,
+  including compressed sync-flush output with the RFC 7692 tail stripped).
+  Outbox bytes must be drained between writes; when the outbox reaches
+  1 MiB `send_write` returns `ANWS_RC_AGAIN` without consuming the chunk.
+  Compression uses the negotiated context; no-context streams create a fresh
+  compressor per message.
+- `anws_conn_pause` makes `feed` consume 0 bytes; `resume` re-enables it.
+  `anws_conn_send_close_ex(..., timeout_ms, now_ms)` records a close deadline
+  and `anws_conn_tick(now_ms)` promotes `close_sent(1)` to `closed(2)` and
+  returns 1 when the deadline has elapsed.
+
+## Streaming compression chunks
+
+```c
+int64_t anws_deflate_ctx_compress_chunk(anws_ctx ctx, const uint8_t *data,
+                                        size_t len, bool finish);
+int64_t anws_inflate_ctx_decompress_chunk(anws_ctx ctx, const uint8_t *data,
+                                          size_t len, uint64_t max_out,
+                                          bool finish);
+```
+
+These operate on existing `anws_deflate_ctx_*` / `anws_inflate_ctx_*` handles.
+`compress_chunk(..., finish=false)` runs `Z_NO_FLUSH`; `finish=true` runs
+`Z_SYNC_FLUSH` and strips the trailing `00 00 ff ff`. `decompress_chunk`
+inflates one compressed fragment incrementally; `finish=true` appends the
+RFC 7692 tail, and `max_out` bounds this call's output (0 = 64 MiB default).
+Returns `ANWS_RC_OK`, `ANWS_RC_DEFLATE` on zlib error/max_out, or
+`ANWS_RC_INVALID_ARGUMENT`. The connection layer uses the same streaming
+inflate path per compressed fragment.
 
 ## Streaming / libuvcpp adapter notes
 
@@ -498,14 +663,15 @@ A libuvcpp `uvcpp_ws_parser` replacement maps as follows:
   code/reason validation and construction; `encode_close_payload` semantics are
   preserved.
 
-The C ABI intentionally does not expose handshake parsing/generation or the
-AnLang connection state machine (`conn.anl`); it is the frame-level surface a
-parser replacement needs.
+The C ABI now also exposes handshake parsing/generation and the connection
+state machine (`anws_conn_*`); the frame-level APIs above remain available for
+hosts that want to drive framing directly with their own reassembly or event
+policy.
 
 ## Threading and runtime isolation
 
 Like the anhttp1/anjson C ABIs, each handle (`anws_parser`, `anws_pctx`,
-`anws_utf8_ctx`, `anws_result`, zlib/PMD contexts) is an independent
+`anws_utf8_ctx`, `anws_result`, `anws_hs`, `anws_conn`, zlib/PMD contexts) is an independent
 single-threaded object, but the underlying AnLang runtime uses process-global
 allocation state without a lock. Concurrent calls from multiple threads must be synchronized
 externally with a mutex, or each thread must run an isolated runtime (for
@@ -535,10 +701,20 @@ the target process.
   payload copy/mask-key/info snapshots; `anws_utf8_ctx_*` over all UTF-8
   vectors, bad-offset reporting, scratch reuse across sizes and SIMD-boundary
   cases.
+- Connection-layer coverage: CSPRNG bytes/keys, generated and explicit client
+  keys, server/client handshake parsing and generation (subprotocol preference,
+  multiple permessage-deflate offers, explicit raw offer lists with zeroed
+  generic options, response parameter/window validation, 101/405 errors),
+  connection events/outbox two-phase reads, auto ping/pong/close, protocol
+  errors, streaming send with fragmentation and `ANWS_RC_AGAIN` backpressure,
+  pause/resume, close deadline tick, injected mask keys, context
+  takeover/no-takeover compressed streaming echo, cumulative inflate limit and
+  incremental compressed fragment events before the final frame.
 - `tests/capi_c_smoke.c`: C11 header/ABI compile and smoke test for the
-  one-shot and reusable context APIs (101 checks).
-- Both suites pass: `capi_smoke: 736 passed, 0 failed`;
-  `capi_c_smoke: 101 checks PASS`.
+  one-shot, reusable context, handshake, connection and streaming APIs (145
+  checks).
+- Both suites pass: `capi_smoke: 953 passed, 0 failed`;
+  `capi_c_smoke: 145 checks PASS`.
 
 ## Microbenchmark (not an HttpArena result)
 
@@ -561,14 +737,20 @@ the target process.
 
 Workloads reuse the repository message shapes (`mask_unmask_1k/64k`,
 64-frame `frame_parse_small`, masked 256-byte `frame_build_256`,
-`text_utf8_1k/64k`, 4 KiB `permessage_deflate_4k`). The reported run used
+`text_utf8_1k/64k`, 4 KiB `permessage_deflate_4k`). The full-feature lanes add
+server/client handshake parse+generate, connection-layer text echo (1 KiB/64
+KiB), fragmented 64 KiB reassembly, auto ping/pong, close handshake, compressed
+connection echo with context takeover vs no-takeover, and streaming send
+(4 KiB chunks) vs one-shot 64 KiB send, each compared with a matching
+frame-layer or alternate-mode lane in the same harness. The reported run used
 `PASSES=3 ROUNDS=9` (27 samples per lane, alternating order), `taskset -c 0`,
-median/min ns per operation; host load average was `5.94 5.33 5.30` at start
-and `6.43 5.52 5.37` at end. Ir is collected with Callgrind
+median/min ns per operation; host load average was `7.78 8.49 7.78` at start
+and `7.29 8.13 7.72` at end. Ir is collected with Callgrind
 `--collect-atstart=no --toggle-collect=<measured helper>` and `LD_BIND_NOW=1`
-(parse: one 64-frame block divided by 64; deflate: 10 calls divided by 10 to
-exclude one-time lazy zlib child-context setup). `make bench-capi` reports the
-same columns plus median/min and per-workload target verdicts.
+(parse: one 64-frame block divided by 64; deflate/connection-pmd: 10 calls
+divided by 10 and handshake: 5000 calls divided by 5000 to exclude one-time
+lazy zlib/OpenSSL/AnLang initialization). `make bench-capi` reports the same
+columns plus median/min and per-workload target verdicts.
 
 ### Historical baseline (before reusable context/fast paths)
 
@@ -588,42 +770,65 @@ PLT/context setup) is retained for comparison:
 
 ### Result (3 passes x 9 rounds, 27 samples/lane, core 0)
 
-| workload | unit | old C ABI median/min ns | new C ABI median/min ns | ref median/min ns | old ref/anws | new ref/new | old Ir | new Ir | ref Ir | ref |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 61.38 / 50.61 | - | 457.63 / 363.60 | 7.46x | 7.46x | 411 | 411 | 2530 | uvcpp |
-| mask_unmask_64k | bytes | 2722.32 / 2137.83 | - | 28168.31 / 22494.86 | 10.35x | 10.35x | 18555 | 18555 | 155746 | uvcpp |
-| frame_parse_small | frames | 114.20 / 101.18 | 28.36 / 25.03 | 65.72 / 59.37 | 0.58x | 2.32x | 1384 | 334 | 713 | uvcpp |
-| frame_build_256 | frames | - | 19.36 / 17.11 | 110.72 / 99.26 | - | 5.72x | - | 265 | 993 | uvcpp |
-| text_utf8_1k | bytes | 18.51 / 15.84 | 19.32 / 18.01 | 67.80 / 59.21 | 3.66x | 3.51x | 256 | 272 | 672 | uws |
-| text_utf8_64k | bytes | 1234.00 / 1089.89 | 1230.50 / 1107.27 | 2654.63 / 2314.94 | 2.15x | 2.16x | 7816 | 7832 | 40992 | uws |
-| permessage_deflate_4k | messages | 7875.47 / 6865.32 | - | 7632.19 / 7123.61 | 0.97x | 0.97x | 46010 | 46010 | 43923 | zlib |
+| workload | unit | old/anws median/min ns | new median/min ns | ref median/min ns | old ref/anws | new ref/new | new Ir | ref Ir | ref |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| mask_unmask_1k | bytes | 57.64 / 46.94 | - | 475.94 / 403.87 | 8.26x | 8.26x | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 2910.92 / 2547.43 | - | 29103.88 / 24875.92 | 10.00x | 10.00x | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 116.44 / 97.73 | 29.39 / 23.15 | 68.44 / 59.92 | 0.59x | 2.33x | 341 | 713 | uvcpp |
+| frame_build_256 | frames | - | 19.96 / 16.83 | 110.27 / 94.80 | - | 5.52x | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 19.83 / 15.36 | 21.30 / 18.08 | 61.67 / 52.19 | 3.11x | 2.90x | 285 | 672 | uws |
+| text_utf8_64k | bytes | 1308.16 / 1115.14 | 1302.05 / 1083.84 | 2823.13 / 2379.76 | 2.16x | 2.17x | 7845 | 40992 | uws |
+| permessage_deflate_4k | messages | 7827.21 / 7087.86 | - | 7924.75 / 6994.27 | 1.01x | 1.01x | 46015 | 43923 | zlib |
+| handshake_server | handshakes | - | 4009.96 / 3502.00 | - | - | - | 28211 | - | none |
+| handshake_client | handshakes | - | 5140.21 / 4483.83 | - | - | - | 34895 | - | none |
+| conn_echo_1k | messages | - | 1926.13 / 1745.95 | 232.88 / 200.00 | - | 0.12x | 6553 | 3216 | frame |
+| conn_echo_64k | messages | - | 102943.30 / 93252.15 | 10009.91 / 8733.40 | - | 0.10x | 253518 | 161945 | frame |
+| conn_fragment_64k | messages | - | 157088.61 / 141714.25 | 12718.29 / 11306.05 | - | 0.08x | 409357 | 200051 | frame |
+| conn_ping_pong | messages | - | 446.33 / 389.16 | 117.27 / 103.27 | - | 0.26x | 3464 | 2124 | frame |
+| conn_close | handshakes | - | 1306.53 / 1123.13 | 339.26 / 285.59 | - | 0.26x | 12096 | 4881 | frame |
+| conn_pmd_takeover_4k | messages | - | 30897.20 / 26896.40 | 36115.52 / 30645.05 | - | 1.17x | 111014 | 186768 | noctx |
+| conn_pmd_noctx_4k | messages | - | 36188.65 / 30912.38 | 31508.08 / 26149.01 | - | 0.87x | 186768 | 111014 | takeover |
+| stream_send_64k | messages | - | 153585.59 / 131792.53 | 75476.50 / 65115.17 | - | 0.49x | 409065 | 230748 | oneshot |
 
-Ratios are `ref / anws` (values below 1x mean the C ABI lane is slower).
-Target verdicts for the reusable/fast lanes: `frame_parse_small` 2.32x
-(>=2.0x PASS, Ir 334 vs 713 = 2.13x), `frame_build_256` 5.72x (>=2.0x PASS,
-Ir 265 vs 993 = 3.75x), `text_utf8_1k` 3.51x (>=2.0x PASS, Ir 272 vs 672 =
-2.47x), `text_utf8_64k` 2.16x (>=1.0x PASS, Ir 7832 vs 40992 = 5.23x), mask
-7.46x/10.35x (PASS, unchanged). `permessage_deflate_4k` is 0.97x wall time
-and 46010 vs 43923 Ir (+4.75% vs direct zlib): zlib's DEFLATE+INFLATE core is
-95.5% of the Ir count, so even a zero-cost wrapper caps at ~1.05x relative to
-the same zlib settings; reaching 2x would require changing zlib or the
-workload. The C ABI avoids staging copies for deflate input via a stack
-`{data,len,cap}` view and direct output capacity reuse; inflate still copies
-the compressed message once to append the RFC 7692 `00 00 ff ff` tail.
+Ratios are `ref / new` (values below 1x mean the new lane is slower). Frame
+lanes vs references: `frame_parse_small` 2.33x (Ir 341 vs 713 = 2.09x),
+`frame_build_256` 5.52x (Ir 265 vs 993 = 3.75x), `text_utf8_1k` 2.90x
+(Ir 285 vs 672 = 2.36x), `text_utf8_64k` 2.17x (Ir 7845 vs 40992 = 5.23x),
+mask 8.26x/10.00x, `permessage_deflate_4k` 1.01x wall (Ir 46015 vs 43923,
++4.8% vs direct zlib; zlib's DEFLATE+INFLATE core is ~95% of the Ir, so the
+wrapper is at the zlib floor). All frame-lane targets are met.
+
+Handshake lanes have no standalone uWS/libuvcpp handshake reference (both
+reference stacks integrate handshake parsing into their HTTP parser), so they
+are reported as absolute latency and Ir only: server parse+response generate
+4.01 us median / 28,211 Ir, client request generate+response parse 5.14 us /
+34,895 Ir.
+
+Connection-layer feature lanes do strictly more work than the raw frame
+parse/build lanes (arbitrary chunk buffering, fragmentation reassembly,
+incremental UTF-8, event queue/pinning, auto ping-pong/close, owned outbox
+copies): vs the frame lane they are 0.12x (`conn_echo_1k`), 0.10x
+(`conn_echo_64k`), 0.08x (`conn_fragment_64k`), 0.26x (`conn_ping_pong`) and
+0.26x (`conn_close`). Those are feature-overhead ratios, not failures against
+a reference feature layer; no 2x target applies to them and their gap is
+listed below. Compressed connection echo with context takeover is 1.17x faster
+and 40% lower Ir than no-context (111,014 vs 186,768 Ir). Streaming send with
+4 KiB chunks is 0.49x the one-shot 64 KiB send (two frames/events per stream
+and 16 sender writes) — it trades throughput for bounded per-call memory.
 
 The build/UTF-8/payload paths use the documented `bytes` handle layout to
-construct zero-copy string views over caller memory; no C bridge functions
-were added or changed, and no compiler/stdlib/read-only reference sources were
-modified. These are C-to-library microbenchmarks, not HttpArena or full
-libuvcpp end-to-end results; no libuvcpp/HttpArena integration was modified or
-run.
+construct zero-copy string views over caller memory; no compiler/stdlib/
+read-only reference sources were modified. These are C-to-library
+microbenchmarks, not HttpArena or full libuvcpp end-to-end results; no
+libuvcpp/HttpArena integration was modified or run.
 
 ## Limitations and not verified
 
 - Only Linux ELF x86-64 is built; Windows/macOS/arm64 depend on the toolchain.
-- The C ABI is frame-level: no handshake, connection state machine, message
-  reassembly, UTF-8 text-frame policy or auto ping/pong/close replies. Callers
-  combine parser results with the UTF-8/close/build/mask helpers.
+- The C ABI is sans-IO: it provides handshakes, the connection state machine
+  and transport-agnostic feed/drain, but no sockets, TCP/TLS, HTTP server or
+  event loop. The connection layer's event/outbox copies make it slower per
+  message than raw frame parse/build; measured overhead is reported above.
 - `anws_parser_execute` copies the remaining call bytes into the parser
   staging handle and `anws_result` owns a payload copy; results never alias
   caller memory. The reusable `anws_ctx_feed` copies the input once per feed
@@ -636,9 +841,10 @@ run.
   `anws_mask_inplace` is zero-copy but uses raw-pointer 8-byte word XOR rather
   than the bytes-handle AVX2 helper.
 - Compression messages are limited to 512 MiB per call (zlib `uInt` boundary);
-  inflate output is bounded by `max_out` (64 MiB default) and window bits 8 is
-  clamped to 9. Compression output pointers are valid only until the next
-  context call/free.
+  inflate output is bounded by `max_out` (64 MiB default); window bits 8 is
+  rejected by zlib/PMD constructors and negotiation (direct connection numeric
+  options map 8 to 9). Compression output pointers are valid only until the
+  next context call/free.
 - Arbitrary positive handles are not validated; corrupted/freed handles and
   mismatched pointer/length arguments are undefined behavior.
 - Multi-threaded runtime isolation (`dlmopen`/separate `.so` namespaces) is
