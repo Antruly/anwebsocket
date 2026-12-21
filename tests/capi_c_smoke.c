@@ -2,6 +2,7 @@
 #include "anwebsocket.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int checks = 0;
@@ -392,6 +393,257 @@ int main(void) {
     anws_inflate_ctx_free(ictx);
     anws_deflate_ctx_free(0);
     anws_inflate_ctx_free(0);
+
+    /* Connection layer C11 smoke: CSPRNG keys, handshakes, streaming send,
+     * event polling, pause/resume, close timeout, mask injection, chunks. */
+    uint8_t rnd1[16] = {0}, rnd2[16] = {0};
+    CHECK(anws_random_bytes(rnd1, sizeof(rnd1)) == ANWS_RC_OK,
+          "random bytes");
+    CHECK(anws_random_bytes(rnd2, sizeof(rnd2)) == ANWS_RC_OK &&
+              memcmp(rnd1, rnd2, sizeof(rnd1)) != 0,
+          "random bytes differ");
+    size_t klen = 0;
+    CHECK(anws_client_key_generate(NULL, 0, &klen) ==
+                  ANWS_RC_BUFFER_TOO_SMALL &&
+              klen == 24,
+          "client key size query");
+    char key24[32] = {0};
+    CHECK(anws_client_key_generate((uint8_t *)key24, sizeof(key24),
+                                  &klen) == ANWS_RC_OK &&
+              klen == 24 && key24[22] == '=' && key24[23] == '=',
+          "client key generate");
+
+    static const char req[] =
+        "GET /chat HTTP/1.1\r\nHost: example.com\r\n"
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        "Sec-WebSocket-Version: 13\r\n"
+        "Sec-WebSocket-Protocol: chat, superchat\r\n"
+        "Sec-WebSocket-Extensions: permessage-deflate; "
+        "client_max_window_bits\r\n\r\n";
+    anws_server_options sop = anws_server_options_default();
+    sop.subprotocols = "superchat, chat";
+    sop.subprotocols_len = strlen(sop.subprotocols);
+    sop.enable_deflate = 1;
+    sop.no_context_takeover = 1;
+    anws_hs hsr = anws_handshake_server((const uint8_t *)req,
+                                        strlen(req), &sop);
+    CHECK(hsr > 0 && anws_hs_ok(hsr) == 1 &&
+              anws_hs_http_status(hsr) == 101 &&
+              anws_hs_deflate(hsr) == 1 &&
+              anws_hs_server_no_context_takeover(hsr) == 1 &&
+              anws_hs_client_max_window_bits(hsr) == 15,
+          "C handshake server fields");
+    uint8_t hbuf[512];
+    size_t hlen2 = 0;
+    CHECK(anws_hs_copy(hsr, ANWS_HS_FIELD_ACCEPT, hbuf, sizeof(hbuf),
+                       &hlen2) == ANWS_RC_OK &&
+              hlen2 == 28 &&
+              memcmp(hbuf, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=", 28) == 0,
+          "C handshake accept");
+    CHECK(anws_hs_copy(hsr, ANWS_HS_FIELD_PROTOCOL, hbuf, sizeof(hbuf),
+                       &hlen2) == ANWS_RC_OK &&
+              hlen2 == 9 && memcmp(hbuf, "superchat", 9) == 0,
+          "C handshake protocol");
+    CHECK(anws_hs_copy(hsr, ANWS_HS_FIELD_RESPONSE, NULL, 0, &hlen2) ==
+                  ANWS_RC_BUFFER_TOO_SMALL &&
+              hlen2 > 0,
+          "C handshake response size query");
+    anws_hs_free(hsr);
+
+    /* Client request with CSPRNG key, server response, client parse. */
+    anws_client_options cop = anws_client_options_default();
+    cop.host = "example.com";
+    cop.host_len = strlen(cop.host);
+    cop.target = "/";
+    cop.target_len = 1;
+    cop.subprotocols = "chat";
+    cop.subprotocols_len = 4;
+    cop.offer_deflate = 1;
+    cop.client_no_context_takeover = 0;
+    cop.server_no_context_takeover = 0;
+    anws_hs hreq = anws_handshake_client_request(NULL, 0, &cop);
+    CHECK(hreq > 0 && anws_hs_ok(hreq) == 1, "C client request random");
+    uint8_t creq[1024], ckey[64];
+    size_t creq_len = 0, ckey_len = 0;
+    CHECK(anws_hs_copy(hreq, ANWS_HS_FIELD_RESPONSE, creq, sizeof(creq),
+                       &creq_len) == ANWS_RC_OK &&
+              anws_hs_copy(hreq, ANWS_HS_FIELD_KEY, ckey, sizeof(ckey),
+                           &ckey_len) == ANWS_RC_OK &&
+              ckey_len == 24,
+          "C client request fields");
+    anws_server_options sop2 = anws_server_options_default();
+    sop2.subprotocols = "chat";
+    sop2.subprotocols_len = 4;
+    sop2.enable_deflate = 1;
+    anws_hs hsr2 = anws_handshake_server(creq, creq_len, &sop2);
+    uint8_t cresp[1024];
+    size_t cresp_len = 0;
+    CHECK(anws_hs_ok(hsr2) == 1 &&
+              anws_hs_copy(hsr2, ANWS_HS_FIELD_RESPONSE, cresp,
+                           sizeof(cresp), &cresp_len) == ANWS_RC_OK,
+          "C server parses client request");
+    anws_hs hcl = anws_handshake_client_parse(cresp, cresp_len, ckey,
+                                              ckey_len, &cop);
+    CHECK(hcl > 0 && anws_hs_ok(hcl) == 1 && anws_hs_deflate(hcl) == 1,
+          "C client parses 101");
+
+    /* Connection streaming send/receive with compressed fragmentation. */
+    anws_conn_options so = anws_conn_options_default(ANWS_ROLE_SERVER);
+    anws_conn_options co = anws_conn_options_default(ANWS_ROLE_CLIENT);
+    co.auto_fragment_size = 64;
+    co.mask_seed = 7;
+    anws_conn sconn = anws_conn_new(&so);
+    anws_conn cconn = anws_conn_new(&co);
+    CHECK(sconn > 0 && cconn > 0 && anws_conn_state(sconn) == 0,
+          "C conn new");
+    CHECK(anws_conn_apply_handshake(sconn, hsr2) == ANWS_RC_OK &&
+              anws_conn_apply_handshake(cconn, hcl) == ANWS_RC_OK,
+          "C conn apply handshake");
+    CHECK(anws_conn_send_begin(cconn, ANWS_OPCODE_TEXT) == ANWS_RC_OK,
+          "C conn stream begin");
+    static const char chunk1[] = "streamed compressed payload ";
+    uint8_t bigmsg[2048];
+    size_t biglen = 0;
+    for (int i = 0; i < 60; i++) {
+        memcpy(bigmsg + biglen, chunk1, strlen(chunk1));
+        biglen += strlen(chunk1);
+    }
+    size_t used = 99;
+    for (size_t off = 0; off < biglen; off += 256) {
+        size_t n = biglen - off < 256 ? biglen - off : 256;
+        CHECK(anws_conn_send_write(cconn, bigmsg + off, n, &used) ==
+                      ANWS_RC_OK &&
+                  used == n,
+              "C conn stream write");
+        size_t olen = 0;
+        anws_conn_out_read(cconn, NULL, 0, &olen);
+        if (olen > 0) {
+            uint8_t *wire = (uint8_t *)malloc(olen);
+            CHECK(wire != NULL &&
+                      anws_conn_out_read(cconn, wire, olen, &olen) ==
+                          ANWS_RC_OK,
+                  "C conn stream drain");
+            if (wire) {
+                size_t fed = 0;
+                CHECK(anws_conn_feed(sconn, wire, olen, &fed) == ANWS_RC_OK &&
+                          fed == olen,
+                      "C conn stream feed");
+                free(wire);
+            }
+        }
+    }
+    CHECK(anws_conn_send_end(cconn) == ANWS_RC_OK,
+          "C conn stream end");
+    size_t olen = 0;
+    anws_conn_out_read(cconn, NULL, 0, &olen);
+    CHECK(olen > 0, "C conn final frames pending");
+    uint8_t *wire = (uint8_t *)malloc(olen ? olen : 1);
+    CHECK(wire != NULL &&
+              anws_conn_out_read(cconn, wire, olen, &olen) == ANWS_RC_OK,
+          "C conn final drain");
+    size_t fed = 0;
+    CHECK(anws_conn_feed(sconn, wire, olen, &fed) == ANWS_RC_OK &&
+              fed == olen,
+          "C conn final feed");
+    free(wire);
+    int got_complete = 0;
+    while (anws_conn_has_event(sconn) == 1) {
+        anws_event ev;
+        CHECK(anws_conn_poll_event(sconn, &ev) == 1, "C conn poll");
+        if (ev.kind == 3) {
+            got_complete = (ev.opcode == ANWS_OPCODE_TEXT &&
+                            ev.payload_len == biglen &&
+                            memcmp(ev.payload, bigmsg, biglen) == 0);
+        }
+    }
+    CHECK(got_complete, "C conn streamed compressed complete");
+
+    /* Pause/resume and close timeout. */
+    size_t used2 = 0;
+    CHECK(anws_conn_pause(cconn) == ANWS_RC_OK &&
+              anws_conn_is_paused(cconn) == 1,
+          "C conn pause");
+    const uint8_t pingf[4] = {0x89, 0x02, 0x70, 0x70};
+    CHECK(anws_conn_feed(cconn, pingf, 0, &used2) == ANWS_RC_OK &&
+              used2 == 0,
+          "C conn paused feed consumes 0");
+    CHECK(anws_conn_resume(cconn) == ANWS_RC_OK &&
+              anws_conn_is_paused(cconn) == 0,
+          "C conn resume");
+    CHECK(anws_conn_send_close_ex(cconn, 1000, (const uint8_t *)"bye", 3,
+                                  50, 100) == ANWS_RC_OK,
+          "C conn close_ex");
+    CHECK(anws_conn_state(cconn) == 1 &&
+              anws_conn_tick(cconn, 149) == 0 &&
+              anws_conn_tick(cconn, 150) == 1 &&
+              anws_conn_state(cconn) == 2,
+          "C conn close timeout tick");
+
+    /* Mask key injection and outbox two-phase read. */
+    anws_conn_options mo = anws_conn_options_default(ANWS_ROLE_CLIENT);
+    mo.mask_seed = 0;
+    anws_conn mc = anws_conn_new(&mo);
+    const uint8_t mk[4] = {0x11, 0x22, 0x33, 0x44};
+    CHECK(anws_conn_set_mask_key(mc, mk) == ANWS_RC_OK &&
+              anws_conn_send_text(mc, (const uint8_t *)"hi", 2) ==
+                  ANWS_RC_OK,
+          "C conn mask inject send");
+    uint8_t mw[16];
+    size_t mlen = 0;
+    CHECK(anws_conn_out_read(mc, mw, 4, &mlen) ==
+                  ANWS_RC_BUFFER_TOO_SMALL &&
+              mlen == 8 && anws_conn_out_len(mc) == 8,
+          "C conn out_read too small preserves");
+    CHECK(anws_conn_out_read(mc, mw, sizeof(mw), &mlen) == ANWS_RC_OK &&
+              mlen == 8 && mw[0] == 0x81 && mw[1] == 0x82 &&
+              memcmp(mw + 2, mk, 4) == 0,
+          "C conn injected mask key bytes");
+    anws_conn_free(mc);
+
+    /* Raw zlib streaming chunks. */
+    anws_ctx dc2 = anws_deflate_ctx_new(15, -1);
+    anws_ctx ic2 = anws_inflate_ctx_new(15);
+    CHECK(dc2 > 0 && ic2 > 0, "C chunk ctx new");
+    const char *ca = "chunk-one-";
+    const char *cb = "chunk-two";
+    CHECK(anws_deflate_ctx_compress_chunk(dc2, (const uint8_t *)ca,
+                                          strlen(ca), false) == ANWS_RC_OK,
+          "C chunk compress a");
+    uint64_t pa = anws_deflate_ctx_output_len(dc2);
+    const uint8_t *ppa = anws_deflate_ctx_output_ptr(dc2);
+    uint8_t cbuf[256];
+    size_t cl = 0;
+    if (pa) {
+        CHECK(pa <= sizeof(cbuf), "C chunk a fits");
+        memcpy(cbuf, ppa, (size_t)pa);
+        cl = (size_t)pa;
+    }
+    CHECK(anws_deflate_ctx_compress_chunk(dc2, (const uint8_t *)cb,
+                                          strlen(cb), true) == ANWS_RC_OK,
+          "C chunk compress b finish");
+    uint64_t pb = anws_deflate_ctx_output_len(dc2);
+    const uint8_t *ppb = anws_deflate_ctx_output_ptr(dc2);
+    if (pb) {
+        CHECK(cl + pb <= sizeof(cbuf), "C chunk b fits");
+        memcpy(cbuf + cl, ppb, (size_t)pb);
+        cl += (size_t)pb;
+    }
+    CHECK(anws_inflate_ctx_decompress_chunk(ic2, cbuf, cl, 0, true) ==
+                  ANWS_RC_OK,
+          "C chunk inflate");
+    CHECK(anws_inflate_ctx_output_len(ic2) == strlen(ca) + strlen(cb) &&
+              memcmp(anws_inflate_ctx_output_ptr(ic2),
+                     "chunk-one-chunk-two", strlen(ca) + strlen(cb)) == 0,
+          "C chunk roundtrip");
+    anws_deflate_ctx_free(dc2);
+    anws_inflate_ctx_free(ic2);
+
+    anws_conn_free(sconn);
+    anws_conn_free(cconn);
+    anws_hs_free(hreq);
+    anws_hs_free(hsr2);
+    anws_hs_free(hcl);
 
     printf("capi_c_smoke: %d checks PASS\n", checks);
     return 0;

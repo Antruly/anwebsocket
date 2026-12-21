@@ -54,6 +54,67 @@ class FrameInfo(ctypes.Structure):
     ]
 
 
+class ConnOptions(ctypes.Structure):
+    _fields_ = [
+        ("max_frame", ctypes.c_uint64),
+        ("max_message", ctypes.c_uint64),
+        ("auto_fragment_size", ctypes.c_uint64),
+        ("close_timeout_ms", ctypes.c_uint64),
+        ("role", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("mask_seed", ctypes.c_uint32),
+        ("client_max_window_bits", ctypes.c_uint32),
+        ("server_max_window_bits", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class ServerOptions(ctypes.Structure):
+    _fields_ = [
+        ("max_header_bytes", ctypes.c_uint64),
+        ("subprotocols", ctypes.c_char_p),
+        ("subprotocols_len", ctypes.c_size_t),
+        ("enable_deflate", ctypes.c_uint32),
+        ("no_context_takeover", ctypes.c_uint32),
+        ("server_max_window_bits", ctypes.c_uint32),
+        ("client_max_window_bits", ctypes.c_uint32),
+    ]
+
+
+class ClientOptions(ctypes.Structure):
+    _fields_ = [
+        ("host", ctypes.c_char_p),
+        ("host_len", ctypes.c_size_t),
+        ("target", ctypes.c_char_p),
+        ("target_len", ctypes.c_size_t),
+        ("origin", ctypes.c_char_p),
+        ("origin_len", ctypes.c_size_t),
+        ("subprotocols", ctypes.c_char_p),
+        ("subprotocols_len", ctypes.c_size_t),
+        ("extensions", ctypes.c_char_p),
+        ("extensions_len", ctypes.c_size_t),
+        ("offer_deflate", ctypes.c_uint32),
+        ("client_no_context_takeover", ctypes.c_uint32),
+        ("server_no_context_takeover", ctypes.c_uint32),
+        ("client_max_window_bits", ctypes.c_uint32),
+        ("server_max_window_bits", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+    ]
+
+
+class Event(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_uint32),
+        ("opcode", ctypes.c_uint32),
+        ("code", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("payload", u8p),
+        ("payload_len", ctypes.c_size_t),
+        ("reason", u8p),
+        ("reason_len", ctypes.c_size_t),
+    ]
+
+
 class Capi:
     def __init__(self, path):
         self.lib = ctypes.CDLL(path)
@@ -189,6 +250,137 @@ class Capi:
         L.anws_utf8_ctx_validate_ex.restype = ctypes.c_int64
         L.anws_utf8_ctx_validate_ex.argtypes = [ctypes.c_int64, u8p,
                                                 ctypes.c_size_t, szp]
+        self._init_conn_api()
+
+    def _init_conn_api(self):
+        L = self.lib
+        L.anws_random_bytes.restype = ctypes.c_int64
+        L.anws_random_bytes.argtypes = [u8p, ctypes.c_size_t]
+        L.anws_client_key_generate.restype = ctypes.c_int64
+        L.anws_client_key_generate.argtypes = [u8p, ctypes.c_size_t, szp]
+        L.anws_handshake_server.restype = ctypes.c_int64
+        L.anws_handshake_server.argtypes = [u8p, ctypes.c_size_t,
+                                            ctypes.POINTER(ServerOptions)]
+        L.anws_handshake_client_request.restype = ctypes.c_int64
+        L.anws_handshake_client_request.argtypes = [u8p, ctypes.c_size_t,
+                                                    ctypes.POINTER(ClientOptions)]
+        L.anws_handshake_client_parse.restype = ctypes.c_int64
+        L.anws_handshake_client_parse.argtypes = [
+            u8p, ctypes.c_size_t, u8p, ctypes.c_size_t,
+            ctypes.POINTER(ClientOptions)]
+        L.anws_hs_free.restype = None
+        L.anws_hs_free.argtypes = [ctypes.c_int64]
+        for name in ("ok", "error", "http_status", "deflate",
+                     "server_no_context_takeover",
+                     "client_no_context_takeover",
+                     "server_max_window_bits", "client_max_window_bits",
+                     "header_len"):
+            fn = getattr(L, "anws_hs_" + name)
+            fn.restype = ctypes.c_int64
+            fn.argtypes = [ctypes.c_int64]
+        L.anws_hs_copy.restype = ctypes.c_int64
+        L.anws_hs_copy.argtypes = [ctypes.c_int64, ctypes.c_uint32, u8p,
+                                   ctypes.c_size_t, szp]
+        L.anws_conn_new.restype = ctypes.c_int64
+        L.anws_conn_new.argtypes = [ctypes.POINTER(ConnOptions)]
+        L.anws_conn_free.restype = None
+        L.anws_conn_free.argtypes = [ctypes.c_int64]
+        L.anws_conn_apply_handshake.restype = ctypes.c_int64
+        L.anws_conn_apply_handshake.argtypes = [ctypes.c_int64, ctypes.c_int64]
+        L.anws_conn_state.restype = ctypes.c_int64
+        L.anws_conn_state.argtypes = [ctypes.c_int64]
+        L.anws_conn_feed.restype = ctypes.c_int64
+        L.anws_conn_feed.argtypes = [ctypes.c_int64, u8p, ctypes.c_size_t, szp]
+        L.anws_conn_has_event.restype = ctypes.c_int64
+        L.anws_conn_has_event.argtypes = [ctypes.c_int64]
+        L.anws_conn_poll_event.restype = ctypes.c_int64
+        L.anws_conn_poll_event.argtypes = [ctypes.c_int64,
+                                           ctypes.POINTER(Event)]
+        L.anws_conn_out_len.restype = ctypes.c_uint64
+        L.anws_conn_out_len.argtypes = [ctypes.c_int64]
+        L.anws_conn_out_read.restype = ctypes.c_int64
+        L.anws_conn_out_read.argtypes = [ctypes.c_int64, u8p,
+                                         ctypes.c_size_t, szp]
+        for name in ("send_text", "send_binary", "send_ping", "send_pong"):
+            fn = getattr(L, "anws_conn_" + name)
+            fn.restype = ctypes.c_int64
+            fn.argtypes = [ctypes.c_int64, u8p, ctypes.c_size_t]
+        L.anws_conn_send_close.restype = ctypes.c_int64
+        L.anws_conn_send_close.argtypes = [ctypes.c_int64, ctypes.c_uint32,
+                                           u8p, ctypes.c_size_t]
+        L.anws_conn_send_close_ex.restype = ctypes.c_int64
+        L.anws_conn_send_close_ex.argtypes = [
+            ctypes.c_int64, ctypes.c_uint32, u8p, ctypes.c_size_t,
+            ctypes.c_uint64, ctypes.c_uint64]
+        L.anws_conn_tick.restype = ctypes.c_int64
+        L.anws_conn_tick.argtypes = [ctypes.c_int64, ctypes.c_uint64]
+        L.anws_conn_set_mask_key.restype = ctypes.c_int64
+        L.anws_conn_set_mask_key.argtypes = [ctypes.c_int64, u8p]
+        for name in ("pause", "resume", "is_paused", "send_end"):
+            fn = getattr(L, "anws_conn_" + name)
+            fn.restype = ctypes.c_int64
+            fn.argtypes = [ctypes.c_int64]
+        L.anws_conn_send_begin.restype = ctypes.c_int64
+        L.anws_conn_send_begin.argtypes = [ctypes.c_int64, ctypes.c_uint32]
+        L.anws_conn_send_write.restype = ctypes.c_int64
+        L.anws_conn_send_write.argtypes = [ctypes.c_int64, u8p,
+                                           ctypes.c_size_t, szp]
+        L.anws_deflate_ctx_compress_chunk.restype = ctypes.c_int64
+        L.anws_deflate_ctx_compress_chunk.argtypes = [
+            ctypes.c_int64, u8p, ctypes.c_size_t, ctypes.c_bool]
+        L.anws_inflate_ctx_decompress_chunk.restype = ctypes.c_int64
+        L.anws_inflate_ctx_decompress_chunk.argtypes = [
+            ctypes.c_int64, u8p, ctypes.c_size_t, ctypes.c_uint64,
+            ctypes.c_bool]
+
+    def hs_str(self, hs, field):
+        n = ctypes.c_size_t(0)
+        rc = self.lib.anws_hs_copy(hs, field, None, 0, ctypes.byref(n))
+        if n.value == 0:
+            assert rc == 0
+            return b""
+        assert rc == -3, rc
+        buf = ctypes.create_string_buffer(n.value + 1)
+        rc = self.lib.anws_hs_copy(hs, field, ctypes.cast(buf, u8p),
+                                   n.value + 1, ctypes.byref(n))
+        assert rc == 0
+        return buf.raw[:n.value]
+
+    def conn_out(self, conn):
+        n = ctypes.c_size_t(0)
+        rc = self.lib.anws_conn_out_read(conn, None, 0, ctypes.byref(n))
+        if n.value == 0:
+            assert rc == 0
+            return b""
+        assert rc == -3, rc
+        buf = ctypes.create_string_buffer(n.value)
+        rc = self.lib.anws_conn_out_read(conn, ctypes.cast(buf, u8p),
+                                         n.value, ctypes.byref(n))
+        assert rc == 0, rc
+        return buf.raw[:n.value]
+
+    def conn_feed(self, conn, data):
+        if not data:
+            return 0
+        p = ctypes.c_char_p(bytes(data))
+        used = ctypes.c_size_t(0xDEAD)
+        rc = self.lib.anws_conn_feed(conn, ctypes.cast(p, u8p), len(data),
+                                     ctypes.byref(used))
+        assert rc == 0, rc
+        return used.value
+
+    def conn_events(self, conn):
+        out = []
+        ev = Event()
+        while self.lib.anws_conn_has_event(conn) == 1:
+            rc = self.lib.anws_conn_poll_event(conn, ctypes.byref(ev))
+            assert rc == 1, rc
+            pl = ctypes.string_at(ev.payload, ev.payload_len) if ev.payload_len else b""
+            rs = ctypes.string_at(ev.reason, ev.reason_len) if ev.reason_len else b""
+            assert (ev.payload_len == 0) or ev.payload
+            assert (ev.reason_len == 0) or ev.reason
+            out.append((ev.kind, ev.opcode, ev.code, ev.flags, pl, rs))
+        return out
 
     @staticmethod
     def buf(data):
@@ -1017,6 +1209,8 @@ def test_compression(c):
         c.lib.anws_pmd_free(pmd)
     check(c.lib.anws_pmd_new(True, False, False, 7, 15, -1) == 0,
           "pmd bad cwb")
+    check(c.lib.anws_pmd_new(True, False, False, 8, 15, -1) == 0,
+          "pmd rejects window bits 8")
     check(c.lib.anws_pmd_new(True, False, False, 15, 16, -1) == 0,
           "pmd bad swb")
     c.lib.anws_pmd_free(0)
@@ -1495,6 +1689,576 @@ def test_autobahn_vectors(c):
     NOTES.append("%d Autobahn/vector wire/UTF-8/close cases" % count)
 
 
+def _conn_opts(role, flags=1 | 2 | 8, seed=1, frag=0, max_msg=0):
+    o = ConnOptions()
+    o.max_frame = 0
+    o.max_message = max_msg
+    o.auto_fragment_size = frag
+    o.close_timeout_ms = 1000
+    o.role = role
+    o.flags = flags
+    o.mask_seed = seed
+    o.client_max_window_bits = 15
+    o.server_max_window_bits = 15
+    return o
+
+
+def _hs_pair(c, srv_opt=None, cli_opt=None, key=None,
+             configure_conn=False):
+    if cli_opt is None:
+        cli_opt = ClientOptions()
+        cli_opt.host = b"example.com"
+        cli_opt.host_len = 11
+        cli_opt.target = b"/chat"
+        cli_opt.target_len = 5
+        cli_opt.subprotocols = b"chat"
+        cli_opt.subprotocols_len = 4
+        cli_opt.offer_deflate = 1
+        cli_opt.client_no_context_takeover = 0
+        cli_opt.server_no_context_takeover = 0
+        cli_opt.client_max_window_bits = 15
+        cli_opt.server_max_window_bits = 15
+    if key is None:
+        href = c.lib.anws_handshake_client_request(None, 0,
+                                                    ctypes.byref(cli_opt))
+    else:
+        kp = ctypes.c_char_p(key)
+        href = c.lib.anws_handshake_client_request(
+            ctypes.cast(kp, u8p), len(key), ctypes.byref(cli_opt))
+    req = c.hs_str(href, 0)
+    ckey = c.hs_str(href, 3)
+    if srv_opt is None:
+        srv_opt = ServerOptions()
+        srv_opt.max_header_bytes = 65536
+        srv_opt.subprotocols = b"chat"
+        srv_opt.subprotocols_len = 4
+        srv_opt.enable_deflate = 1
+        srv_opt.no_context_takeover = 0
+        srv_opt.server_max_window_bits = 15
+        srv_opt.client_max_window_bits = 15
+    rp = ctypes.c_char_p(req)
+    hresp = c.lib.anws_handshake_server(ctypes.cast(rp, u8p), len(req),
+                                        ctypes.byref(srv_opt))
+    resp = c.hs_str(hresp, 0)
+    assert c.lib.anws_hs_ok(hresp) == 1
+    rpp = ctypes.c_char_p(resp)
+    ckp = ctypes.c_char_p(ckey)
+    hcli = c.lib.anws_handshake_client_parse(
+        ctypes.cast(rpp, u8p), len(resp), ctypes.cast(ckp, u8p), len(ckey),
+        ctypes.byref(cli_opt))
+    if configure_conn:
+        so = _conn_opts(0)
+        co = _conn_opts(1)
+        sc = c.lib.anws_conn_new(ctypes.byref(so))
+        cc = c.lib.anws_conn_new(ctypes.byref(co))
+        assert c.lib.anws_conn_apply_handshake(sc, hresp) == 0
+        assert c.lib.anws_conn_apply_handshake(cc, hcli) == 0
+        return href, hresp, hcli, sc, cc
+    return href, hresp, hcli
+
+
+def test_connection_layer(c):
+    # CSPRNG bytes and generated client key.
+    b1 = ctypes.create_string_buffer(16)
+    b2 = ctypes.create_string_buffer(16)
+    check(c.lib.anws_random_bytes(ctypes.cast(b1, u8p), 16) == 0 and
+          any(b1.raw[:16]) and
+          c.lib.anws_random_bytes(ctypes.cast(b2, u8p), 16) == 0 and
+          b1.raw[:16] != b2.raw[:16], "CSPRNG random_bytes")
+    n = ctypes.c_size_t(0)
+    check(c.lib.anws_client_key_generate(None, 0, ctypes.byref(n)) == -3 and
+          n.value == 24, "client key size query")
+    kb = ctypes.create_string_buffer(25)
+    check(c.lib.anws_client_key_generate(ctypes.cast(kb, u8p), 25,
+                                         ctypes.byref(n)) == 0 and
+          n.value == 24 and kb.raw[22:24] == b"==",
+          "client key generate")
+    k2 = ctypes.create_string_buffer(25)
+    c.lib.anws_client_key_generate(ctypes.cast(k2, u8p), 25, ctypes.byref(n))
+    check(kb.raw[:24] != k2.raw[:24], "client keys differ")
+
+    # Server handshake: preference list, multiple offers, RFC accept, params.
+    req = (b"GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+           b"Connection: Upgrade\r\n"
+           b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+           b"Sec-WebSocket-Version: 13\r\n"
+           b"Sec-WebSocket-Protocol: chat, superchat\r\n"
+           b"Sec-WebSocket-Extensions: permessage-deflate; "
+           b"server_max_window_bits=8, permessage-deflate; "
+           b"server_max_window_bits=10; client_max_window_bits; "
+           b"client_no_context_takeover\r\n\r\n")
+    so = ServerOptions()
+    so.max_header_bytes = 65536
+    so.subprotocols = b"missing, superchat, chat"
+    so.subprotocols_len = 23
+    so.enable_deflate = 1
+    so.no_context_takeover = 1
+    so.server_max_window_bits = 15
+    so.client_max_window_bits = 12
+    rp = ctypes.c_char_p(req)
+    hs = c.lib.anws_handshake_server(ctypes.cast(rp, u8p), len(req),
+                                     ctypes.byref(so))
+    check(hs > 0 and c.lib.anws_hs_ok(hs) == 1 and
+          c.lib.anws_hs_http_status(hs) == 101 and
+          c.lib.anws_hs_error(hs) == 0, "C handshake server ok")
+    check(c.hs_str(hs, 5) == b"superchat", "C subprotocol preference")
+    check(c.hs_str(hs, 4) == b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+          "C handshake accept RFC example")
+    check(c.lib.anws_hs_deflate(hs) == 1 and
+          c.lib.anws_hs_server_no_context_takeover(hs) == 1 and
+          c.lib.anws_hs_client_no_context_takeover(hs) == 1 and
+          c.lib.anws_hs_server_max_window_bits(hs) == 10 and
+          c.lib.anws_hs_client_max_window_bits(hs) == 12,
+          "C handshake pmd params")
+    resp = c.hs_str(hs, 0)
+    check(b"Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n" in resp and
+          b"Sec-WebSocket-Protocol: superchat\r\n" in resp and
+          b"server_max_window_bits=10" in resp and
+          b"client_max_window_bits=12" in resp and
+          b"server_no_context_takeover" in resp and
+          b"client_no_context_takeover" in resp, "C server response headers")
+    check(c.lib.anws_hs_header_len(hs) == len(req), "C hs header len")
+    c.lib.anws_hs_free(hs)
+
+    # Error response (405) and no-context-offer rule; window bits 8 rejected.
+    post = req.replace(b"GET ", b"POST ", 1)
+    pbuf = ctypes.c_char_p(post)
+    bad = c.lib.anws_handshake_server(ctypes.cast(pbuf, u8p), len(post),
+                                      ctypes.byref(so))
+    check(c.lib.anws_hs_ok(bad) == 0 and
+          c.lib.anws_hs_http_status(bad) == 405 and
+          b"HTTP/1.1 405" in c.hs_str(bad, 0), "C handshake 405")
+    c.lib.anws_hs_free(bad)
+    req_noctx = (b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+                 b"Connection: Upgrade\r\n"
+                 b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                 b"Sec-WebSocket-Version: 13\r\n"
+                 b"Sec-WebSocket-Extensions: permessage-deflate\r\n\r\n")
+    r1 = ctypes.c_char_p(req_noctx)
+    h2 = c.lib.anws_handshake_server(ctypes.cast(r1, u8p), len(req_noctx),
+                                     ctypes.byref(so))
+    ext2 = c.hs_str(h2, 6)
+    check(c.lib.anws_hs_deflate(h2) == 1 and
+          b"server_no_context_takeover" in ext2 and
+          b"client_no_context_takeover" not in ext2,
+          "C server does not echo unoffered client_no_context_takeover")
+    c.lib.anws_hs_free(h2)
+
+    # Client request with random key, explicit key, multi-offer extension
+    # override, server response roundtrip and parse validation.
+    hreq, hresp, hcli = _hs_pair(c)
+    ckey = c.hs_str(hreq, 3)
+    check(c.lib.anws_hs_ok(hreq) == 1 and len(ckey) == 24 and
+          b"Sec-WebSocket-Key: " + ckey + b"\r\n" in c.hs_str(hreq, 0),
+          "C client request random key")
+    check(c.lib.anws_hs_ok(hresp) == 1 and c.lib.anws_hs_ok(hcli) == 1 and
+          c.lib.anws_hs_deflate(hcli) == 1 and
+          c.hs_str(hcli, 5) == b"chat", "C client parse 101 + pmd")
+    hreq2 = c.lib.anws_handshake_client_request(
+        None, 0, ctypes.byref(ClientOptions()))
+    check(c.lib.anws_hs_ok(hreq2) == 1 and
+          len(c.hs_str(hreq2, 3)) == 24, "C default client options")
+    c.lib.anws_hs_free(hreq2)
+    for h in (hreq, hresp, hcli):
+        c.lib.anws_hs_free(h)
+
+    # Explicit multi-offer client extension list.
+    co = ClientOptions()
+    co.host = b"example.com"
+    co.host_len = 11
+    co.target = b"/"
+    co.target_len = 1
+    offers = (b"permessage-deflate; server_max_window_bits=8, "
+              b"permessage-deflate; server_max_window_bits=10")
+    co.extensions = offers
+    co.extensions_len = len(offers)
+    hq = c.lib.anws_handshake_client_request(
+        ctypes.cast(ctypes.c_char_p(b"dGhlIHNhbXBsZSBub25jZQ=="), u8p), 24,
+        ctypes.byref(co))
+    qreq = c.hs_str(hq, 0)
+    check(c.lib.anws_hs_ok(hq) == 1 and offers in qreq,
+          "C multi-offer request header")
+    sop = ServerOptions()
+    sop.max_header_bytes = 65536
+    sop.enable_deflate = 1
+    sop.server_max_window_bits = 15
+    sop.client_max_window_bits = 15
+    qp = ctypes.c_char_p(qreq)
+    hsp = c.lib.anws_handshake_server(ctypes.cast(qp, u8p), len(qreq),
+                                      ctypes.byref(sop))
+    pr = c.hs_str(hsp, 0)
+    pp = ctypes.c_char_p(pr)
+    kp = ctypes.c_char_p(b"dGhlIHNhbXBsZSBub25jZQ==")
+    hcp = c.lib.anws_handshake_client_parse(
+        ctypes.cast(pp, u8p), len(pr), ctypes.cast(kp, u8p), 24,
+        ctypes.byref(co))
+    check(c.lib.anws_hs_ok(hcp) == 1 and c.lib.anws_hs_deflate(hcp) == 1 and
+          c.lib.anws_hs_server_max_window_bits(hcp) == 10,
+          "C multi-offer response accepted")
+    # Same response rejected when the offer only allows a smaller window.
+    co2 = ClientOptions()
+    co2.host = b"example.com"
+    co2.host_len = 11
+    co2.target = b"/"
+    co2.target_len = 1
+    offers2 = b"permessage-deflate; server_max_window_bits=9"
+    co2.extensions = offers2
+    co2.extensions_len = len(offers2)
+    hcp2 = c.lib.anws_handshake_client_parse(
+        ctypes.cast(pp, u8p), len(pr), ctypes.cast(kp, u8p), 24,
+        ctypes.byref(co2))
+    check(c.lib.anws_hs_ok(hcp2) == 0 and
+          c.lib.anws_hs_error(hcp2) == 14,
+          "C response window exceeds offer rejected")
+    c.lib.anws_hs_free(hq)
+    c.lib.anws_hs_free(hsp)
+    c.lib.anws_hs_free(hcp)
+    c.lib.anws_hs_free(hcp2)
+
+    # Bad accept value rejected by client parse.
+    greq = (b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n"
+            b"Connection: Upgrade\r\n"
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            b"Sec-WebSocket-Version: 13\r\n\r\n")
+    grp = ctypes.c_char_p(greq)
+    ghs = c.lib.anws_handshake_server(ctypes.cast(grp, u8p), len(greq),
+                                      ctypes.byref(sop))
+    good = c.hs_str(ghs, 0)
+    c.lib.anws_hs_free(ghs)
+    badresp = good.replace(b"s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
+                           b"AAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+    bp = ctypes.c_char_p(badresp)
+    hbad = c.lib.anws_handshake_client_parse(
+        ctypes.cast(bp, u8p), len(badresp),
+        ctypes.cast(ctypes.c_char_p(b"dGhlIHNhbXBsZSBub25jZQ=="), u8p), 24,
+        None)
+    check(c.lib.anws_hs_ok(hbad) == 0 and c.lib.anws_hs_error(hbad) == 12,
+          "C client rejects bad accept")
+    c.lib.anws_hs_free(hbad)
+
+    # Connection event loop, outbox two-phase read, ping/pong/close.
+    so = _conn_opts(0, seed=0)
+    co = _conn_opts(1, seed=1)
+    sc = c.lib.anws_conn_new(ctypes.byref(so))
+    cc = c.lib.anws_conn_new(ctypes.byref(co))
+    check(sc > 0 and cc > 0 and
+          c.lib.anws_conn_state(sc) == 0 and
+          c.lib.anws_conn_state(cc) == 0, "C conn new/state")
+    check(c.lib.anws_conn_send_text(
+        cc, ctypes.cast(ctypes.c_char_p(b"hello conn"), u8p), 10) == 0,
+        "C conn send text")
+    wlen = c.lib.anws_conn_out_len(cc)
+    check(wlen == 16, "C conn out_len")
+    n = ctypes.c_size_t(0xDEAD)
+    check(c.lib.anws_conn_out_read(cc, None, 0, ctypes.byref(n)) == -3 and
+          n.value == wlen and c.lib.anws_conn_out_len(cc) == wlen,
+          "C conn out_read size query")
+    small = ctypes.create_string_buffer(4)
+    check(c.lib.anws_conn_out_read(cc, ctypes.cast(small, u8p), 4,
+                                   ctypes.byref(n)) == -3 and
+          n.value == wlen and c.lib.anws_conn_out_len(cc) == wlen,
+          "C conn out_read too small preserves outbox")
+    wire = c.conn_out(cc)
+    check(len(wire) == wlen and c.lib.anws_conn_out_len(cc) == 0,
+          "C conn out_read consumes")
+    check(c.conn_feed(sc, wire) == len(wire), "C conn feed")
+    evs = c.conn_events(sc)
+    check([e[0] for e in evs] == [1, 2, 3] and evs[-1][4] == b"hello conn" and
+          evs[-1][1] == 1, "C conn receive events")
+    # binary + ping/pong auto reply
+    check(c.lib.anws_conn_send_binary(
+        cc, ctypes.cast(ctypes.c_char_p(b"\x00\xff"), u8p), 2) == 0,
+        "C conn send binary")
+    c.conn_feed(sc, c.conn_out(cc))
+    evs = c.conn_events(sc)
+    check(evs[-1][0] == 3 and evs[-1][1] == 2 and
+          evs[-1][4] == b"\x00\xff", "C conn binary complete")
+    check(c.lib.anws_conn_send_ping(
+        cc, ctypes.cast(ctypes.c_char_p(b"pp"), u8p), 2) == 0,
+        "C conn send ping")
+    c.conn_feed(sc, c.conn_out(cc))
+    evs = c.conn_events(sc)
+    check(evs[-1][0] == 4 and evs[-1][4] == b"pp", "C conn ping event")
+    pong = c.conn_out(sc)
+    check(len(pong) == 4 and pong[0] == 0x8A, "C conn auto pong frame")
+    c.conn_feed(cc, pong)
+    evs = c.conn_events(cc)
+    check(evs[-1][0] == 5 and evs[-1][4] == b"pp", "C conn pong event")
+    # Unmasked client frame rejected by server role.
+    badwire = c.lib.anws_conn_feed(
+        sc, ctypes.cast(ctypes.c_char_p(b"\x81\x02hi"), u8p), 4,
+        ctypes.byref(n))
+    check(badwire == 0 and n.value == 4, "C conn feed unmasked server bytes")
+    evs = c.conn_events(sc)
+    check(evs and evs[-1][0] == 7 and evs[-1][2] == 8 and
+          c.lib.anws_conn_state(sc) == 3, "C conn protocol error event")
+    c.lib.anws_conn_free(sc)
+    c.lib.anws_conn_free(cc)
+
+    # Streaming send with auto fragmentation + pause/resume + close timeout.
+    so = _conn_opts(0)
+    co = _conn_opts(1, frag=60)
+    sc = c.lib.anws_conn_new(ctypes.byref(so))
+    cc = c.lib.anws_conn_new(ctypes.byref(co))
+    check(c.lib.anws_conn_send_begin(cc, 1) == 0,
+          "C conn stream begin")
+    used = ctypes.c_size_t(0)
+    chunks = [b"a" * 100, b"b" * 100, b"c" * 37]
+    for ch in chunks:
+        p = ctypes.c_char_p(ch)
+        check(c.lib.anws_conn_send_write(
+            cc, ctypes.cast(p, u8p), len(ch), ctypes.byref(used)) == 0 and
+              used.value == len(ch), "C conn stream write")
+    check(c.lib.anws_conn_send_end(cc) == 0, "C conn stream end")
+    wire = c.conn_out(cc)
+    frames, errs = c.parse_frames_from_chunks([wire], role=0)
+    check(len(frames) >= 3 and not errs and
+          frames[0]["opcode"] == 1 and frames[0]["fin"] == 0 and
+          all(f["opcode"] == 0 for f in frames[1:]) and
+          frames[-1]["fin"] == 1 and
+          b"".join(f["payload"] for f in frames) == b"".join(chunks),
+          "C conn stream frames fragmented")
+    check(c.lib.anws_conn_pause(sc) == 0 and
+          c.lib.anws_conn_is_paused(sc) == 1 and
+          c.conn_feed(sc, wire) == 0 and
+          c.lib.anws_conn_has_event(sc) == 0, "C conn paused feed 0")
+    check(c.lib.anws_conn_resume(sc) == 0 and
+          c.lib.anws_conn_is_paused(sc) == 0 and
+          c.conn_feed(sc, wire) == len(wire), "C conn resume feed")
+    evs = c.conn_events(sc)
+    check(evs[-1][0] == 3 and evs[-1][4] == b"".join(chunks),
+          "C conn streamed message reassembled")
+    # close timeout
+    check(c.lib.anws_conn_send_close_ex(
+        cc, 1000, ctypes.cast(ctypes.c_char_p(b"bye"), u8p), 3, 100, 1000) == 0,
+        "C conn close_ex")
+    check(c.lib.anws_conn_state(cc) == 1 and
+          c.lib.anws_conn_tick(cc, 1099) == 0 and
+          c.lib.anws_conn_state(cc) == 1, "C conn close timeout pending")
+    check(c.lib.anws_conn_tick(cc, 1100) == 1 and
+          c.lib.anws_conn_state(cc) == 2 and
+          c.lib.anws_conn_tick(cc, 1200) == 0, "C conn close timeout fires")
+    c.conn_feed(sc, c.conn_out(cc))
+    evs = c.conn_events(sc)
+    check(evs[-1][0] == 6 and evs[-1][2] == 1000 and evs[-1][5] == b"bye",
+          "C conn close event reason")
+    c.lib.anws_conn_free(sc)
+    c.lib.anws_conn_free(cc)
+
+    # Mask key injection and deterministic seed.
+    so = _conn_opts(1, seed=0)
+    m1 = c.lib.anws_conn_new(ctypes.byref(so))
+    m2 = c.lib.anws_conn_new(ctypes.byref(so))
+    k4 = ctypes.create_string_buffer(b"\x11\x22\x33\x44", 4)
+    check(c.lib.anws_conn_set_mask_key(
+        m1, ctypes.cast(k4, u8p)) == 0, "C conn set mask key")
+    check(c.lib.anws_conn_send_text(
+        m1, ctypes.cast(ctypes.c_char_p(b"hi"), u8p), 2) == 0,
+        "C conn masked send")
+    mw = c.conn_out(m1)
+    check(mw[0] == 0x81 and mw[1] == 0x82 and mw[2:6] == b"\x11\x22\x33\x44",
+          "C conn injected mask key")
+    c.lib.anws_conn_free(m1)
+    c.lib.anws_conn_free(m2)
+    co = _conn_opts(1, seed=7)
+    d1 = c.lib.anws_conn_new(ctypes.byref(co))
+    d2 = c.lib.anws_conn_new(ctypes.byref(co))
+    for d in (d1, d2):
+        c.lib.anws_conn_send_text(
+            d, ctypes.cast(ctypes.c_char_p(b"same"), u8p), 4)
+    check(c.conn_out(d1) == c.conn_out(d2),
+          "C conn deterministic test seed")
+    c.lib.anws_conn_free(d1)
+    c.lib.anws_conn_free(d2)
+
+    # Backpressure: outbox >= 1 MiB returns ANWS_RC_AGAIN (-5).
+    co = _conn_opts(1, seed=1)
+    bp = c.lib.anws_conn_new(ctypes.byref(co))
+    big = b"z" * (1048576 + 16)
+    check(c.lib.anws_conn_send_binary(
+        bp, ctypes.cast(ctypes.c_char_p(big), u8p), len(big)) == 0,
+        "C conn fill outbox")
+    check(c.lib.anws_conn_send_begin(bp, 1) == 0, "C conn bp begin")
+    used = ctypes.c_size_t(99)
+    check(c.lib.anws_conn_send_write(
+        bp, ctypes.cast(ctypes.c_char_p(b"x"), u8p), 1,
+        ctypes.byref(used)) == -5 and used.value == 0,
+        "C conn backpressure AGAIN")
+    c.conn_out(bp)
+    check(c.lib.anws_conn_send_write(
+        bp, ctypes.cast(ctypes.c_char_p(b"x"), u8p), 1,
+        ctypes.byref(used)) == 0 and used.value == 1 and
+          c.lib.anws_conn_send_end(bp) == 0, "C conn backpressure resumes")
+    c.conn_out(bp)
+    c.lib.anws_conn_free(bp)
+
+    # Compressed connection streaming: fragmented send + streaming inflate,
+    # context takeover and no-context takeover.
+    for noctx in (0, 1):
+        co = ClientOptions()
+        co.host = b"example.com"
+        co.host_len = 11
+        co.target = b"/"
+        co.target_len = 1
+        co.offer_deflate = 1
+        co.client_no_context_takeover = noctx
+        co.server_no_context_takeover = noctx
+        co.client_max_window_bits = 15
+        co.server_max_window_bits = 15
+        sop = ServerOptions()
+        sop.max_header_bytes = 65536
+        sop.enable_deflate = 1
+        sop.no_context_takeover = noctx
+        sop.server_max_window_bits = 15
+        sop.client_max_window_bits = 15
+        hq = c.lib.anws_handshake_client_request(
+            None, 0, ctypes.byref(co))
+        qreq = c.hs_str(hq, 0)
+        qkey = c.hs_str(hq, 3)
+        qp = ctypes.c_char_p(qreq)
+        hsr = c.lib.anws_handshake_server(
+            ctypes.cast(qp, u8p), len(qreq), ctypes.byref(sop))
+        sresp = c.hs_str(hsr, 0)
+        rp2 = ctypes.c_char_p(sresp)
+        kp2 = ctypes.c_char_p(qkey)
+        hcl = c.lib.anws_handshake_client_parse(
+            ctypes.cast(rp2, u8p), len(sresp), ctypes.cast(kp2, u8p),
+            len(qkey), ctypes.byref(co))
+        check(c.lib.anws_hs_ok(hcl) == 1 and
+              c.lib.anws_hs_deflate(hcl) == 1, "C pmd handshake noctx=%d" % noctx)
+        so = _conn_opts(0, flags=1 | 2 | 8, seed=0, frag=0)
+        co2 = _conn_opts(1, flags=1 | 2 | 8, seed=1, frag=64)
+        sc = c.lib.anws_conn_new(ctypes.byref(so))
+        cc = c.lib.anws_conn_new(ctypes.byref(co2))
+        c.lib.anws_conn_apply_handshake(sc, hsr)
+        c.lib.anws_conn_apply_handshake(cc, hcl)
+        payload = (b'{"compressed":"stream","n":%d}' % 17) * 900
+        check(c.lib.anws_conn_send_begin(cc, 1) == 0, "C pmd stream begin")
+        for i in range(0, len(payload), 1000):
+            ch = payload[i:i + 1000]
+            p = ctypes.c_char_p(ch)
+            rc = c.lib.anws_conn_send_write(
+                cc, ctypes.cast(p, u8p), len(ch), ctypes.byref(used))
+            check(rc == 0 and used.value == len(ch),
+                  "C pmd stream write noctx=%d" % noctx)
+            c.conn_feed(sc, c.conn_out(cc))
+        check(c.lib.anws_conn_send_end(cc) == 0, "C pmd stream end")
+        c.conn_feed(sc, c.conn_out(cc))
+        evs = c.conn_events(sc)
+        completes = [e[4] for e in evs if e[0] == 3]
+        frags = [e for e in evs if e[0] == 2]
+        check(len(completes) == 1 and completes[0] == payload and len(frags) >= 2,
+              "C pmd streamed inflate noctx=%d frags=%d" % (noctx, len(frags)))
+        # Echo back through server streaming send and verify client.
+        check(c.lib.anws_conn_send_begin(sc, 1) == 0, "C pmd echo begin")
+        for i in range(0, len(payload), 777):
+            ch = payload[i:i + 777]
+            p = ctypes.c_char_p(ch)
+            rc = c.lib.anws_conn_send_write(
+                sc, ctypes.cast(p, u8p), len(ch), ctypes.byref(used))
+            check(rc == 0, "C pmd echo write")
+            c.conn_feed(cc, c.conn_out(sc))
+        check(c.lib.anws_conn_send_end(sc) == 0, "C pmd echo end")
+        c.conn_feed(cc, c.conn_out(sc))
+        evs = c.conn_events(cc)
+        comps = [e[4] for e in evs if e[0] == 3]
+        check(len(comps) == 1 and comps[0] == payload,
+              "C pmd echo complete noctx=%d" % noctx)
+        # Empty compressed message and second context-takeover message.
+        check(c.lib.anws_conn_send_text(
+            cc, ctypes.cast(ctypes.c_char_p(b"second"), u8p), 6) == 0,
+            "C pmd second send")
+        c.conn_feed(sc, c.conn_out(cc))
+        evs = c.conn_events(sc)
+        comps = [e[4] for e in evs if e[0] == 3]
+        check(comps == [b"second"], "C pmd context second noctx=%d" % noctx)
+        check(c.lib.anws_conn_send_text(cc, None, 0) == 0,
+              "C pmd empty send")
+        c.conn_feed(sc, c.conn_out(cc))
+        evs = c.conn_events(sc)
+        comps = [e[4] for e in evs if e[0] == 3]
+        check(comps == [b""], "C pmd empty message noctx=%d" % noctx)
+        c.lib.anws_conn_free(sc)
+        c.lib.anws_conn_free(cc)
+        c.lib.anws_hs_free(hq)
+        c.lib.anws_hs_free(hsr)
+        c.lib.anws_hs_free(hcl)
+
+    # Compressed message size cap (bomb protection) through the connection.
+    co = ClientOptions()
+    co.host = b"example.com"
+    co.host_len = 11
+    co.target = b"/"
+    co.target_len = 1
+    co.offer_deflate = 1
+    co.client_no_context_takeover = 1
+    co.server_no_context_takeover = 1
+    co.client_max_window_bits = 15
+    co.server_max_window_bits = 15
+    hq = c.lib.anws_handshake_client_request(None, 0, ctypes.byref(co))
+    qreq = c.hs_str(hq, 0)
+    qkey = c.hs_str(hq, 3)
+    sop = ServerOptions()
+    sop.max_header_bytes = 65536
+    sop.enable_deflate = 1
+    sop.no_context_takeover = 1
+    sop.server_max_window_bits = 15
+    sop.client_max_window_bits = 15
+    qp = ctypes.c_char_p(qreq)
+    hsr = c.lib.anws_handshake_server(ctypes.cast(qp, u8p), len(qreq),
+                                      ctypes.byref(sop))
+    sresp = c.hs_str(hsr, 0)
+    rp2 = ctypes.c_char_p(sresp)
+    kp2 = ctypes.c_char_p(qkey)
+    hcl = c.lib.anws_handshake_client_parse(
+        ctypes.cast(rp2, u8p), len(sresp), ctypes.cast(kp2, u8p), len(qkey),
+        ctypes.byref(co))
+    so = _conn_opts(0, max_msg=50000)
+    co2 = _conn_opts(1)
+    sc = c.lib.anws_conn_new(ctypes.byref(so))
+    cc = c.lib.anws_conn_new(ctypes.byref(co2))
+    c.lib.anws_conn_apply_handshake(sc, hsr)
+    c.lib.anws_conn_apply_handshake(cc, hcl)
+    check(c.lib.anws_conn_send_binary(
+        cc, ctypes.cast(ctypes.c_char_p(b"\x00" * 120000), u8p), 120000) == 0,
+        "C pmd bomb send")
+    c.conn_feed(sc, c.conn_out(cc))
+    evs = c.conn_events(sc)
+    check(any(e[0] == 7 for e in evs) and c.lib.anws_conn_state(sc) == 3,
+          "C pmd max_message cap enforced")
+    c.lib.anws_conn_free(sc)
+    c.lib.anws_conn_free(cc)
+    c.lib.anws_hs_free(hq)
+    c.lib.anws_hs_free(hsr)
+    c.lib.anws_hs_free(hcl)
+
+    # Streaming raw zlib chunk APIs.
+    dc = c.lib.anws_deflate_ctx_new(15, -1)
+    ic = c.lib.anws_inflate_ctx_new(15)
+    check(dc > 0 and ic > 0, "C chunk zlib new")
+    comp = b""
+    for chunk, fin in [(b"hello " * 200, False), (b"stream world " * 200, True)]:
+        rc = c.lib.anws_deflate_ctx_compress_chunk(
+            dc, ctypes.cast(ctypes.c_char_p(chunk), u8p), len(chunk), fin)
+        check(rc == 0, "C compress_chunk rc")
+        comp += c.pmd_output(dc, "deflate_ctx")
+    out = b""
+    splits = [comp[:3], comp[3:17], comp[17:]]
+    for idx, part in enumerate(splits):
+        if not part and idx < len(splits) - 1:
+            continue
+        rc = c.lib.anws_inflate_ctx_decompress_chunk(
+            ic, ctypes.cast(ctypes.c_char_p(part), u8p), len(part),
+            0, idx == len(splits) - 1)
+        check(rc == 0, "C decompress_chunk rc")
+        out += c.pmd_output(ic, "inflate_ctx")
+    check(out == b"hello " * 200 + b"stream world " * 200,
+          "C streaming chunks roundtrip")
+    c.lib.anws_deflate_ctx_free(dc)
+    c.lib.anws_inflate_ctx_free(ic)
+    NOTES.append("connection layer handshake/events/streaming/pmd cases")
+
+
 def main():
     if not os.path.exists(LIB):
         raise SystemExit("missing %s (run `make lib`)" % LIB)
@@ -1508,6 +2272,7 @@ def main():
     test_build_and_mask(c)
     test_compression(c)
     test_autobahn_vectors(c)
+    test_connection_layer(c)
     for note in NOTES:
         print("note:", note)
     print("capi_smoke: %d passed, %d failed" % (PASS, FAIL))

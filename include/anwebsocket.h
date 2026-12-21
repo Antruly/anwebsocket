@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -70,7 +71,8 @@ typedef enum anws_rc {
     ANWS_RC_INVALID_ARGUMENT = -1,
     ANWS_RC_NO_MEMORY = -2,
     ANWS_RC_BUFFER_TOO_SMALL = -3,
-    ANWS_RC_DEFLATE = -4
+    ANWS_RC_DEFLATE = -4,
+    ANWS_RC_AGAIN = -5 /* outbox backpressure; drain and retry */
 } anws_rc;
 
 /* Protocol error identifiers (match anwebsocket model err_*). */
@@ -331,6 +333,201 @@ const uint8_t *anws_pmd_output_ptr(anws_pmd pmd);
 /* Copy the Sec-WebSocket-Extensions header value for the negotiated params. */
 int64_t anws_pmd_extension_header(anws_pmd pmd, uint8_t *out, size_t cap,
                                   size_t *out_len);
+
+
+/* ==================================================================
+ * Connection layer (handshake, state machine, events, streaming send)
+ * ================================================================== */
+
+typedef int64_t anws_hs;
+typedef int64_t anws_conn;
+
+/* Connection option flags (anws_conn_options.flags). */
+enum {
+    ANWS_CONN_AUTO_PONG = 1u,
+    ANWS_CONN_AUTO_CLOSE = 2u,
+    ANWS_CONN_ALLOW_NON_MINIMAL = 4u,
+    ANWS_CONN_VALIDATE_UTF8 = 8u,
+    ANWS_CONN_PERMESSAGE_DEFLATE = 16u,
+    ANWS_CONN_CLIENT_NO_CONTEXT = 32u,
+    ANWS_CONN_SERVER_NO_CONTEXT = 64u
+};
+
+/* Connection construction options.  Zero max_frame/max_message selects the
+ * library defaults (16 MiB / 64 MiB).  mask_seed == 0 uses the OS CSPRNG for
+ * client masking keys; a nonzero seed selects the reproducible test PRNG.
+ * Per-message deflate parameters are applied from anws_hs after the
+ * handshake via anws_conn_apply_handshake(). */
+typedef struct anws_conn_options {
+    uint64_t max_frame;              /* offset 0 */
+    uint64_t max_message;            /* offset 8 */
+    uint64_t auto_fragment_size;     /* offset 16 */
+    uint64_t close_timeout_ms;       /* offset 24 */
+    uint32_t role;                   /* offset 32: ANWS_ROLE_SERVER/CLIENT */
+    uint32_t flags;                  /* offset 36: ANWS_CONN_* bits */
+    uint32_t mask_seed;              /* offset 40: 0 = CSPRNG */
+    uint32_t client_max_window_bits; /* offset 44: 0/15 -> 15 */
+    uint32_t server_max_window_bits; /* offset 48: 0/15 -> 15 */
+    uint32_t reserved;               /* offset 52 */
+} anws_conn_options;
+
+static inline anws_conn_options anws_conn_options_default(uint32_t role) {
+    anws_conn_options o;
+    memset(&o, 0, sizeof(o));
+    o.close_timeout_ms = 5000;
+    o.role = role;
+    o.flags = ANWS_CONN_AUTO_PONG | ANWS_CONN_AUTO_CLOSE |
+              ANWS_CONN_VALIDATE_UTF8;
+    o.client_max_window_bits = 15;
+    o.server_max_window_bits = 15;
+    return o;
+}
+
+/* Server handshake options.  subprotocols is a comma-separated server
+ * preference list; the first entry offered by the client is selected.
+ * enable_deflate enables permessage-deflate negotiation; no_context_takeover
+ * configures server_no_context_takeover (client_no_context_takeover is only
+ * echoed when the client offered it). */
+typedef struct anws_server_options {
+    uint64_t max_header_bytes;       /* offset 0: 0 -> 65536 */
+    const char *subprotocols;        /* offset 8 */
+    size_t subprotocols_len;         /* offset 16 */
+    uint32_t enable_deflate;         /* offset 24 */
+    uint32_t no_context_takeover;    /* offset 28 */
+    uint32_t server_max_window_bits; /* offset 32: 0 -> 15 */
+    uint32_t client_max_window_bits; /* offset 36: 0 -> 15 */
+} anws_server_options;
+
+static inline anws_server_options anws_server_options_default(void) {
+    anws_server_options o;
+    memset(&o, 0, sizeof(o));
+    o.max_header_bytes = 65536;
+    o.server_max_window_bits = 15;
+    o.client_max_window_bits = 15;
+    return o;
+}
+
+/* Client handshake options.  extensions, when non-NULL and non-empty, is used
+ * verbatim as the Sec-WebSocket-Extensions offer list (supports multiple
+ * comma-separated permessage-deflate offers) instead of the single offer built
+ * from offer_deflate/window bits.  The same extensions value must be supplied
+ * to anws_handshake_client_parse to validate the response against those
+ * offers. */
+typedef struct anws_client_options {
+    const char *host;                    /* offset 0 */
+    size_t host_len;                     /* offset 8 */
+    const char *target;                  /* offset 16 */
+    size_t target_len;                   /* offset 24 */
+    const char *origin;                  /* offset 32 */
+    size_t origin_len;                   /* offset 40 */
+    const char *subprotocols;            /* offset 48 */
+    size_t subprotocols_len;             /* offset 56 */
+    const char *extensions;              /* offset 64 */
+    size_t extensions_len;               /* offset 72 */
+    uint32_t offer_deflate;              /* offset 80 */
+    uint32_t client_no_context_takeover; /* offset 84 */
+    uint32_t server_no_context_takeover; /* offset 88 */
+    uint32_t client_max_window_bits;     /* offset 92 */
+    uint32_t server_max_window_bits;     /* offset 96 */
+    uint32_t reserved;                   /* offset 100 */
+} anws_client_options;
+
+static inline anws_client_options anws_client_options_default(void) {
+    anws_client_options o;
+    memset(&o, 0, sizeof(o));
+    o.client_no_context_takeover = 1;
+    o.server_no_context_takeover = 1;
+    o.client_max_window_bits = 15;
+    o.server_max_window_bits = 15;
+    return o;
+}
+
+/* Handshake result string fields for anws_hs_copy(). */
+typedef enum anws_hs_field {
+    ANWS_HS_FIELD_RESPONSE = 0,   /* generated request or response/error text */
+    ANWS_HS_FIELD_TARGET = 1,
+    ANWS_HS_FIELD_ORIGIN = 2,
+    ANWS_HS_FIELD_KEY = 3,        /* client Sec-WebSocket-Key */
+    ANWS_HS_FIELD_ACCEPT = 4,     /* Sec-WebSocket-Accept */
+    ANWS_HS_FIELD_PROTOCOL = 5,   /* selected subprotocol */
+    ANWS_HS_FIELD_EXTENSIONS = 6  /* negotiated/offered extension header */
+} anws_hs_field;
+
+/* Connection event returned by anws_conn_poll_event().  payload/reason point
+ * into connection-owned buffers valid until the next poll or free; they are
+ * NULL when the corresponding length is 0. */
+typedef struct anws_event {
+    uint32_t kind;          /* ANWS event kind 0..7 (model ev_*) */
+    uint32_t opcode;        /* RFC 6455 opcode */
+    uint32_t code;          /* close code or protocol error code */
+    uint32_t flags;         /* bit 0 FIN, bit 1 compressed */
+    const uint8_t *payload; /* offset 16 */
+    size_t payload_len;     /* offset 24 */
+    const uint8_t *reason;  /* offset 32 */
+    size_t reason_len;      /* offset 40 */
+} anws_event;
+
+/* CSPRNG keys and handshake parsing/generation. */
+int64_t anws_random_bytes(uint8_t *out, size_t len);
+int64_t anws_client_key_generate(uint8_t *out, size_t cap, size_t *out_len);
+anws_hs anws_handshake_server(const uint8_t *request, size_t request_len,
+                              const anws_server_options *opts);
+anws_hs anws_handshake_client_request(const uint8_t *key, size_t key_len,
+                                      const anws_client_options *opts);
+anws_hs anws_handshake_client_parse(const uint8_t *response, size_t response_len,
+                                   const uint8_t *key, size_t key_len,
+                                   const anws_client_options *opts);
+void anws_hs_free(anws_hs hs);
+int64_t anws_hs_ok(anws_hs hs);
+int64_t anws_hs_error(anws_hs hs);
+int64_t anws_hs_http_status(anws_hs hs);
+int64_t anws_hs_deflate(anws_hs hs);
+int64_t anws_hs_server_no_context_takeover(anws_hs hs);
+int64_t anws_hs_client_no_context_takeover(anws_hs hs);
+int64_t anws_hs_server_max_window_bits(anws_hs hs);
+int64_t anws_hs_client_max_window_bits(anws_hs hs);
+int64_t anws_hs_header_len(anws_hs hs);
+int64_t anws_hs_copy(anws_hs hs, uint32_t field, uint8_t *out, size_t cap,
+                     size_t *out_len);
+
+/* Connection state machine: roles, event polling, outbox and streaming send. */
+anws_conn anws_conn_new(const anws_conn_options *opts);
+void anws_conn_free(anws_conn conn);
+int64_t anws_conn_apply_handshake(anws_conn conn, anws_hs hs);
+int64_t anws_conn_state(anws_conn conn);
+int64_t anws_conn_feed(anws_conn conn, const uint8_t *data, size_t len,
+                       size_t *out_consumed);
+int64_t anws_conn_has_event(anws_conn conn);
+int64_t anws_conn_poll_event(anws_conn conn, anws_event *out);
+uint64_t anws_conn_out_len(anws_conn conn);
+int64_t anws_conn_out_read(anws_conn conn, uint8_t *out, size_t cap,
+                           size_t *out_len);
+int64_t anws_conn_send_text(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_binary(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_ping(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_pong(anws_conn conn, const uint8_t *data, size_t len);
+int64_t anws_conn_send_close(anws_conn conn, uint32_t code,
+                             const uint8_t *reason, size_t reason_len);
+int64_t anws_conn_send_close_ex(anws_conn conn, uint32_t code,
+                                const uint8_t *reason, size_t reason_len,
+                                uint64_t timeout_ms, uint64_t now_ms);
+int64_t anws_conn_tick(anws_conn conn, uint64_t now_ms);
+int64_t anws_conn_set_mask_key(anws_conn conn, const uint8_t key[4]);
+int64_t anws_conn_pause(anws_conn conn);
+int64_t anws_conn_resume(anws_conn conn);
+int64_t anws_conn_is_paused(anws_conn conn);
+int64_t anws_conn_send_begin(anws_conn conn, uint32_t opcode);
+int64_t anws_conn_send_write(anws_conn conn, const uint8_t *data, size_t len,
+                             size_t *out_consumed);
+int64_t anws_conn_send_end(anws_conn conn);
+
+/* Streaming compression chunks for raw zlib contexts.  Works with the existing
+ * anws_deflate_ctx_* / anws_inflate_ctx_* handles and output accessors. */
+int64_t anws_deflate_ctx_compress_chunk(anws_ctx ctx, const uint8_t *data,
+                                        size_t len, bool finish);
+int64_t anws_inflate_ctx_decompress_chunk(anws_ctx ctx, const uint8_t *data,
+                                          size_t len, uint64_t max_out,
+                                          bool finish);
 
 #ifdef __cplusplus
 }

@@ -6,7 +6,8 @@
   ;; reuses the AnLang frame, masking, UTF-8, close-payload and deflate modules;
   ;; this file only adds opaque handles, input copies and caller-buffer copies.
 
-  (import "model.anl" (only ws_frame))
+  (import "model.anl" (only ws_frame ws_options ws_server_opts ws_client_opts
+          ws_handshake))
   (import "frame.anl"
     (only parse_frame append_frame_string parse_close_payload
           encode_close_payload close_info))
@@ -14,7 +15,18 @@
   (import "utf8val.anl" (only state_new feed_bytes))
   (import "deflate.anl"
     (only zlib_deflate_new zlib_deflate_free zlib_inflate_new zlib_inflate_free
-          deflate_into inflate_into))
+          deflate_into inflate_into deflate_stream_into inflate_stream_into
+          buf_set_str))
+  (import "handshake.anl"
+    (only handshake_server_opts handshake_client_request_ext
+          handshake_client_parse_ext))
+  (import "crypto.anl" (only client_key))
+  (import "conn.anl"
+    (only ws_conn_new ws_conn_free ws_conn_state ws_conn_apply_negotiated
+          ws_recv ws_has_event ws_next_event ws_send_text ws_send_binary
+          ws_send_ping ws_send_pong ws_send_close ws_flush ws_conn_out_len
+          ws_out_append ws_conn_set_mask_key ws_conn_set_paused ws_conn_paused
+          ws_conn_timeout_close ws_send_begin ws_send_write ws_send_end))
 
   ;; Stack bytes-handle mirror for zero-copy views over caller memory.  The
   ;; documented bytes handle header is {data pointer, len, cap}; the unchecked
@@ -1529,9 +1541,9 @@
     (params (is_server bool) (cnc bool) (snc bool)
             (cwb u32) (swb u32) (level i32))
     (ret i64) (effects alloc)
-    (if (or (lt cwb (const u32 8)) (gt cwb (const u32 15)))
+    (if (or (lt cwb (const u32 9)) (gt cwb (const u32 15)))
       (do (return (const i64 0))) (do))
-    (if (or (lt swb (const u32 8)) (gt swb (const u32 15)))
+    (if (or (lt swb (const u32 9)) (gt swb (const u32 15)))
       (do (return (const i64 0))) (do))
     (let lvl (if (or (lt level (const i32 0)) (gt level (const i32 9)))
                  (const i32 3) level))
@@ -1694,4 +1706,753 @@
       (set hdr (str.concat hdr "; server_max_window_bits="))
       (set hdr (str.concat hdr (str.from_u64 swb)))) (do))
     (return (call copy_from_string hdr out cap out_len)))
+;; ==================================================================
+  ;; Connection layer: handshake, CSPRNG keys, connection state machine,
+  ;; events, streaming send and streaming compression chunks.
+  ;; ==================================================================
+
+  (fn magic_hs (params) (ret u64) (effects) (return (const u64 4705794676157862000)))
+  (fn magic_conn (params) (ret u64) (effects) (return (const u64 4705794676157862001)))
+
+  (fn opt_u64
+    (params (p (rawptr u8)) (off u64))
+    (ret u64) (effects alloc) (safety unsafe)
+    (let a (add (ptr.to_u64 p) off))
+    (return (ptr.load (ptr.from_u64 u64 a))))
+
+  (fn opt_u32
+    (params (p (rawptr u8)) (off u64))
+    (ret u32) (effects alloc) (safety unsafe)
+    (let a (add (ptr.to_u64 p) off))
+    (return (ptr.load (ptr.from_u64 u32 a))))
+
+  (fn opt_put_u64
+    (params (p (rawptr-mut u8)) (off u64) (v u64))
+    (ret unit) (effects alloc) (safety unsafe)
+    (let a (add (ptr.to_u64 p) off))
+    (ptr.store (ptr.from_u64 u64 a) v)
+    (return (const unit)))
+
+  (fn opt_put_u32
+    (params (p (rawptr-mut u8)) (off u64) (v u32))
+    (ret unit) (effects alloc) (safety unsafe)
+    (let a (add (ptr.to_u64 p) off))
+    (ptr.store (ptr.from_u64 u32 a) v)
+    (return (const unit)))
+
+  (fn opt_str
+    (params (p (rawptr u8)) (poff u64) (loff u64))
+    (ret string) (effects alloc) (safety unsafe)
+    (let a (call opt_u64 p poff))
+    (let n (call opt_u64 p loff))
+    (if (or (eq a (const u64 0)) (eq n (const u64 0))) (do (return "")) (do))
+    (if (gt n (call max_input_len)) (do (return "")) (do))
+    (return (call raw_str_view (ptr.from_u64 u8 a) n)))
+
+  ;; CSPRNG helpers ---------------------------------------------------
+  (fn anws_random_bytes
+    (doc "Fill caller memory with OS CSPRNG bytes (OpenSSL RAND_bytes).")
+    (params (out (rawptr-mut u8)) (len u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (and (ptr.is_null out) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_zlib_len)) (do (return (call rc_invalid))) (do))
+    (if (eq len (const u64 0)) (do (return (const i64 0))) (do))
+    (let h (bytes.new len))
+    (if (le h (const i64 0)) (do (return (call rc_nomem))) (do))
+    (let r (unsafe (call.extern anwebsocket random_bytes h (cast wrap i64 len))))
+    (if (ne r (cast wrap i64 len)) (do
+      (bytes.free h)
+      (return (call rc_invalid))) (do))
+    (let cp (bytes.copy_to_raw h (const u64 0) out len))
+    (bytes.free h)
+    (if cp (do (return (const i64 0))) (do))
+    (return (call rc_invalid)))
+
+  (fn anws_client_key_generate
+    (doc "Generate a fresh 24-char Base64 RFC 6455 client key.")
+    (params (out (rawptr-mut u8)) (cap u64) (out_len (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (let k (call client_key))
+    (if (ne (str.len k) (const u64 24)) (do (return (call rc_invalid))) (do))
+    (return (call copy_from_string k out cap out_len)))
+
+  ;; Handshake result carrier ----------------------------------------
+  ;; Layout (144 bytes): 0 magic, 8 ok, 16 err, 24 http_status,
+  ;; 32 deflate, 40 snc, 48 cnc, 56 swb, 64 cwb, 72 header_len,
+  ;; 80 response pid, 88 target pid, 96 origin pid, 104 key pid,
+  ;; 112 accept pid, 120 protocol pid, 128 extensions pid.
+  (fn hs_ok (params (id i64)) (ret bool) (effects alloc)
+    (if (le id (const i64 0)) (do (return (const bool false))) (do))
+    (return (eq (call c_rd id (const u64 0)) (call magic_hs))))
+
+  (fn pin_str_opt
+    (params (s string))
+    (ret u64) (effects alloc)
+    (if (eq (str.len s) (const u64 0)) (do (return (const u64 0))) (do))
+    (return (cast wrap u64 (str.pin s))))
+
+  (fn hs_make
+    (params (h ws_handshake))
+    (ret i64) (effects alloc)
+    (let ok (get h ok))
+    (let err (get h err))
+    (let status (get h http_status))
+    (let deflate (get h deflate))
+    (let snc (get h server_no_context_takeover))
+    (let cnc (get h client_no_context_takeover))
+    (let swb (get h server_max_window_bits))
+    (let cwb (get h client_max_window_bits))
+    (let hil (get h header_len))
+    (let sresp (get h response))
+    (let starget (get h target))
+    (let sorigin (get h origin))
+    (let skey (get h key))
+    (let saccept (get h accept))
+    (let sproto (get h protocol))
+    (let sext (get h extensions))
+    (drop h)
+    (let c (call carrier_new (const u64 144)))
+    (if (le c (const i64 0)) (do (return (const i64 0))) (do))
+    (call c_wr c (const u64 0) (call magic_hs))
+    (call c_wr c (const u64 8) (if ok (const u64 1) (const u64 0)))
+    (call c_wr c (const u64 16) (cast wrap u64 err))
+    (call c_wr c (const u64 24) (cast wrap u64 status))
+    (call c_wr c (const u64 32) (if deflate (const u64 1) (const u64 0)))
+    (call c_wr c (const u64 40) (if snc (const u64 1) (const u64 0)))
+    (call c_wr c (const u64 48) (if cnc (const u64 1) (const u64 0)))
+    (call c_wr c (const u64 56) (cast wrap u64 swb))
+    (call c_wr c (const u64 64) (cast wrap u64 cwb))
+    (call c_wr c (const u64 72) hil)
+    (call c_wr c (const u64 80) (call pin_str_opt sresp))
+    (call c_wr c (const u64 88) (call pin_str_opt starget))
+    (call c_wr c (const u64 96) (call pin_str_opt sorigin))
+    (call c_wr c (const u64 104) (call pin_str_opt skey))
+    (call c_wr c (const u64 112) (call pin_str_opt saccept))
+    (call c_wr c (const u64 120) (call pin_str_opt sproto))
+    (call c_wr c (const u64 128) (call pin_str_opt sext))
+    (return c))
+
+  (fn hs_unpin_field
+    (params (id i64) (off u64))
+    (ret unit) (effects alloc)
+    (let pid (call c_rd_i64 id off))
+    (if (ne pid (const i64 0)) (do (str.unpin pid)) (do))
+    (return (const unit)))
+
+  (fn anws_hs_free
+    (params (hs i64)) (ret unit) (effects alloc) (export c)
+    (if (not (call hs_ok hs)) (do (return (const unit))) (do))
+    (call hs_unpin_field hs (const u64 80))
+    (call hs_unpin_field hs (const u64 88))
+    (call hs_unpin_field hs (const u64 96))
+    (call hs_unpin_field hs (const u64 104))
+    (call hs_unpin_field hs (const u64 112))
+    (call hs_unpin_field hs (const u64 120))
+    (call hs_unpin_field hs (const u64 128))
+    (call c_wr hs (const u64 0) (const u64 0))
+    (bytes.free hs)
+    (return (const unit)))
+
+  (fn hs_flag
+    (params (hs i64) (off u64)) (ret i64) (effects alloc)
+    (if (not (call hs_ok hs)) (do (return (call rc_invalid))) (do))
+    (return (cast wrap i64 (call c_rd hs off))))
+
+  (fn anws_hs_ok
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 8))))
+  (fn anws_hs_error
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 16))))
+  (fn anws_hs_http_status
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 24))))
+  (fn anws_hs_deflate
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 32))))
+  (fn anws_hs_server_no_context_takeover
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 40))))
+  (fn anws_hs_client_no_context_takeover
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 48))))
+  (fn anws_hs_server_max_window_bits
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 56))))
+  (fn anws_hs_client_max_window_bits
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (return (call hs_flag hs (const u64 64))))
+  (fn anws_hs_header_len
+    (params (hs i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call hs_ok hs)) (do (return (call rc_invalid))) (do))
+    (return (cast wrap i64 (call c_rd hs (const u64 72)))))
+
+  ;; field: 0 response, 1 target, 2 origin, 3 key, 4 accept, 5 protocol,
+  ;; 6 extensions.
+  (fn anws_hs_copy
+    (doc "Copy handshake string field (0 response..6 extensions); two-phase buffer contract.")
+    (params (hs i64) (field u32) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call hs_ok hs)) (do (return (call rc_invalid))) (do))
+    (if (gt field (const u32 6)) (do (return (call rc_invalid))) (do))
+    (if (ptr.is_null out_len) (do (return (call rc_invalid))) (do))
+    (let off (add (const u64 80) (mul (cast wrap u64 field) (const u64 8))))
+    (let pid (call c_rd_i64 hs off))
+    (if (eq pid (const i64 0)) (do
+      (return (call copy_from_string "" out cap out_len)))
+      (do))
+    (let s (str.pinned pid))
+    (return (call copy_from_string s out cap out_len)))
+
+  (fn read_server_opts
+    (params (opts (rawptr u8)))
+    (ret ws_server_opts) (effects alloc) (safety unsafe)
+    (let maxhdr (const u64 65536))
+    (let sub "")
+    (let endef (const bool false))
+    (let noctx (const bool false))
+    (let swb (const u32 15))
+    (let cwb (const u32 15))
+    (if (not (ptr.is_null opts)) (do
+      (let mh (call opt_u64 opts (const u64 0)))
+      (if (gt mh (const u64 0)) (do (set maxhdr mh)) (do))
+      (set sub (call opt_str opts (const u64 8) (const u64 16)))
+      (set endef (ne (call opt_u32 opts (const u64 24)) (const u32 0)))
+      (set noctx (ne (call opt_u32 opts (const u64 28)) (const u32 0)))
+      (let s1 (call opt_u32 opts (const u64 32)))
+      (let c1 (call opt_u32 opts (const u64 36)))
+      (if (ne s1 (const u32 0)) (do (set swb s1)) (do))
+      (if (ne c1 (const u32 0)) (do (set cwb c1)) (do)))
+      (do))
+    (return (make ws_server_opts
+      (field subprotocol sub)
+      (field enable_deflate endef)
+      (field no_context_takeover noctx)
+      (field server_max_window_bits swb)
+      (field client_max_window_bits cwb)
+      (field max_header_bytes maxhdr))))
+
+  (fn read_client_opts
+    (params (opts (rawptr u8)))
+    (ret ws_client_opts) (effects alloc) (safety unsafe)
+    (let host "localhost")
+    (let target "/")
+    (let origin "")
+    (let protos "")
+    (let offer (const bool false))
+    (let cnc (const bool true))
+    (let snc (const bool true))
+    (let cwb (const u32 15))
+    (let swb (const u32 15))
+    (if (not (ptr.is_null opts)) (do
+      (let h (call opt_str opts (const u64 0) (const u64 8)))
+      (if (gt (str.len h) (const u64 0)) (do (set host h)) (do))
+      (let t (call opt_str opts (const u64 16) (const u64 24)))
+      (if (gt (str.len t) (const u64 0)) (do (set target t)) (do))
+      (set origin (call opt_str opts (const u64 32) (const u64 40)))
+      (set protos (call opt_str opts (const u64 48) (const u64 56)))
+      (set offer (ne (call opt_u32 opts (const u64 80)) (const u32 0)))
+      (set cnc (ne (call opt_u32 opts (const u64 84)) (const u32 0)))
+      (set snc (ne (call opt_u32 opts (const u64 88)) (const u32 0)))
+      (let c (call opt_u32 opts (const u64 92)))
+      (let s (call opt_u32 opts (const u64 96)))
+      (if (ne c (const u32 0)) (do (set cwb c)) (do))
+      (if (ne s (const u32 0)) (do (set swb s)) (do)))
+      (do))
+    (return (make ws_client_opts
+      (field host host)
+      (field target target)
+      (field origin origin)
+      (field subprotocols protos)
+      (field offer_deflate offer)
+      (field client_no_context_takeover cnc)
+      (field server_no_context_takeover snc)
+      (field client_max_window_bits cwb)
+      (field server_max_window_bits swb))))
+
+  (fn anws_handshake_server
+    (doc "Parse an HTTP/1.1 WebSocket upgrade request and build the 101/error response.")
+    (params (req (rawptr u8)) (len u64) (opts (rawptr u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (and (ptr.is_null req) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (let reqs (if (eq len (const u64 0)) "" (call raw_str_view req len)))
+    (let so (call read_server_opts opts))
+    (let hs (call handshake_server_opts reqs so))
+    (return (call hs_make hs)))
+
+  (fn anws_handshake_client_request
+    (doc "Build a client upgrade request; key NULL/0 generates a CSPRNG key.")
+    (params (key (rawptr u8)) (key_len u64) (opts (rawptr u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (and (ptr.is_null key) (gt key_len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt key_len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (let ks "")
+    (if (eq key_len (const u64 0)) (do (set ks (call client_key)))
+      (do (set ks (call raw_str_view key key_len))))
+    (let co (call read_client_opts opts))
+    (let ext "")
+    (if (not (ptr.is_null opts)) (do
+      (set ext (call opt_str opts (const u64 64) (const u64 72))))
+      (do))
+    (let hs (call handshake_client_request_ext ks co ext))
+    (return (call hs_make hs)))
+
+  (fn anws_handshake_client_parse
+    (doc "Validate a 101 response against the client key and options/extension offers.")
+    (params (resp (rawptr u8)) (len u64) (key (rawptr u8)) (key_len u64)
+            (opts (rawptr u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (and (ptr.is_null resp) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null key) (gt key_len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (or (gt len (call max_input_len)) (gt key_len (call max_input_len)))
+      (do (return (call rc_invalid))) (do))
+    (let rs (if (eq len (const u64 0)) "" (call raw_str_view resp len)))
+    (let ks (if (eq key_len (const u64 0)) "" (call raw_str_view key key_len)))
+    (let co (call read_client_opts opts))
+    (let ext "")
+    (if (not (ptr.is_null opts)) (do
+      (set ext (call opt_str opts (const u64 64) (const u64 72))))
+      (do))
+    (let hs (call handshake_client_parse_ext rs ks co ext))
+    (return (call hs_make hs)))
+
+  ;; Connection layer carrier ----------------------------------------
+  ;; Layout (96 bytes): 0 magic, 8 ws_conn handle, 16 ev payload bytes
+  ;; handle, 24 ev reason bytes handle, 32 close deadline ms,
+  ;; 40 has_deadline, 48 default close timeout ms, 56 reserved.
+  (fn rc_again (params) (ret i64) (effects) (return (const i64 -5)))
+
+  (fn conn_ok (params (id i64)) (ret bool) (effects alloc)
+    (if (le id (const i64 0)) (do (return (const bool false))) (do))
+    (return (eq (call c_rd id (const u64 0)) (call magic_conn))))
+
+  (fn conn_ws (params (id i64)) (ret i64) (effects alloc)
+    (return (call c_rd_i64 id (const u64 8))))
+
+  (fn anws_conn_new
+    (doc "Create a connection handle from anws_conn_options (NULL = server defaults).")
+    (params (opts (rawptr u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (let maxf (const u64 0))
+    (let maxm (const u64 0))
+    (let frag (const u64 0))
+    (let timeout (const u64 5000))
+    (let role (const u32 0))
+    (let flags (const u32 11))
+    (let seed (const u32 0))
+    (let cwb (const u32 15))
+    (let swb (const u32 15))
+    (if (not (ptr.is_null opts)) (do
+      (set maxf (call opt_u64 opts (const u64 0)))
+      (set maxm (call opt_u64 opts (const u64 8)))
+      (set frag (call opt_u64 opts (const u64 16)))
+      (set timeout (call opt_u64 opts (const u64 24)))
+      (set role (call opt_u32 opts (const u64 32)))
+      (set flags (call opt_u32 opts (const u64 36)))
+      (set seed (call opt_u32 opts (const u64 40)))
+      (let c0 (call opt_u32 opts (const u64 44)))
+      (let s0 (call opt_u32 opts (const u64 48)))
+      (if (ne c0 (const u32 0)) (do (set cwb c0)) (do))
+      (if (ne s0 (const u32 0)) (do (set swb s0)) (do)))
+      (do))
+    (if (gt role (const u32 1)) (do (return (call rc_invalid))) (do))
+    (let wo (make ws_options
+      (field max_frame maxf)
+      (field max_message maxm)
+      (field allow_non_minimal (ne (band flags (const u32 4)) (const u32 0)))
+      (field auto_pong (ne (band flags (const u32 1)) (const u32 0)))
+      (field auto_close_reply (ne (band flags (const u32 2)) (const u32 0)))
+      (field permessage_deflate (ne (band flags (const u32 16)) (const u32 0)))
+      (field client_no_context_takeover (ne (band flags (const u32 32)) (const u32 0)))
+      (field server_no_context_takeover (ne (band flags (const u32 64)) (const u32 0)))
+      (field client_max_window_bits cwb)
+      (field server_max_window_bits swb)
+      (field auto_fragment_size frag)
+      (field mask_seed seed)
+      (field validate_utf8 (ne (band flags (const u32 8)) (const u32 0)))))
+    (let wh (call ws_conn_new role wo))
+    (if (le wh (const i64 0)) (do (return (const i64 0))) (do))
+    (let c (call carrier_new (const u64 96)))
+    (if (le c (const i64 0)) (do (call ws_conn_free wh) (return (const i64 0))) (do))
+    (let ph (bytes.new (const u64 256)))
+    (let rh (bytes.new (const u64 256)))
+    (if (or (le ph (const i64 0)) (le rh (const i64 0))) (do
+      (if (gt ph (const i64 0)) (do (bytes.free ph)) (do))
+      (if (gt rh (const i64 0)) (do (bytes.free rh)) (do))
+      (bytes.free c)
+      (call ws_conn_free wh)
+      (return (const i64 0))) (do))
+    (call c_wr c (const u64 0) (call magic_conn))
+    (call c_wr c (const u64 8) (cast wrap u64 wh))
+    (call c_wr c (const u64 16) (cast wrap u64 ph))
+    (call c_wr c (const u64 24) (cast wrap u64 rh))
+    (call c_wr c (const u64 32) (const u64 0))
+    (call c_wr c (const u64 40) (const u64 0))
+    (call c_wr c (const u64 48) timeout)
+    (return c))
+
+  (fn anws_conn_free
+    (params (conn i64)) (ret unit) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (const unit))) (do))
+    (let wh (call conn_ws conn))
+    (if (gt wh (const i64 0)) (do (call ws_conn_free wh)) (do))
+    (let ph (call c_rd_i64 conn (const u64 16)))
+    (if (gt ph (const i64 0)) (do (bytes.free ph)) (do))
+    (let rh (call c_rd_i64 conn (const u64 24)))
+    (if (gt rh (const i64 0)) (do (bytes.free rh)) (do))
+    (call c_wr conn (const u64 0) (const u64 0))
+    (bytes.free conn)
+    (return (const unit)))
+
+  (fn anws_conn_apply_handshake
+    (doc "Apply negotiated permessage-deflate parameters from anws_hs.")
+    (params (conn i64) (hs i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (not (call hs_ok hs)) (do (return (call rc_invalid))) (do))
+    (if (ne (call c_rd hs (const u64 8)) (const u64 0)) (do
+      (let defon (ne (call c_rd hs (const u64 32)) (const u64 0)))
+      (let snc (ne (call c_rd hs (const u64 40)) (const u64 0)))
+      (let cnc (ne (call c_rd hs (const u64 48)) (const u64 0)))
+      (let swb (cast wrap u32 (call c_rd hs (const u64 56))))
+      (let cwb (cast wrap u32 (call c_rd hs (const u64 64))))
+      (call ws_conn_apply_negotiated (call conn_ws conn) defon snc cnc swb cwb))
+      (do))
+    (return (const i64 0)))
+
+  (fn anws_conn_state
+    (params (conn i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (return (cast wrap i64 (call ws_conn_state (call conn_ws conn)))))
+
+  (fn anws_conn_feed
+    (doc "Feed wire bytes; returns ANWS_RC_OK and consumed bytes (0 when paused).")
+    (params (conn i64) (data (rawptr u8)) (len u64)
+            (out_consumed (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed (const u64 0))) (do))
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
+    (let used (call ws_recv (call conn_ws conn) s (const u64 0) len))
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed used)) (do))
+    (return (const i64 0)))
+
+  (fn anws_conn_has_event
+    (params (conn i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (call ws_has_event (call conn_ws conn)) (do (return (const i64 1))) (do))
+    (return (const i64 0)))
+
+  (fn anws_conn_poll_event
+    (doc "Pop next event into *out (payload/reason point into conn-owned buffers until next poll/free).")
+    (params (conn i64) (out (rawptr-mut u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (ptr.is_null out) (do (return (call rc_invalid))) (do))
+    (if (not (call ws_has_event (call conn_ws conn))) (do (return (const i64 0))) (do))
+    (let e (call ws_next_event (call conn_ws conn)))
+    (let kind (get e kind))
+    (let op (get e opcode))
+    (let code (get e code))
+    (let flags (get e flags))
+    (let payload (get e payload))
+    (let reason (get e reason))
+    (drop e)
+    (let ph (call c_rd_i64 conn (const u64 16)))
+    (let rh (call c_rd_i64 conn (const u64 24)))
+    (let okt0 (bytes.truncate ph (const u64 0)))
+    (let okt1 (bytes.truncate rh (const u64 0)))
+    (let plen (str.len payload))
+    (let rlen (str.len reason))
+    (if (gt plen (const u64 0)) (do
+      (let ok1 (bytes.append_str ph payload)))
+      (do))
+    (if (gt rlen (const u64 0)) (do
+      (let ok2 (bytes.append_str rh reason)))
+      (do))
+    (call opt_put_u32 out (const u64 0) kind)
+    (call opt_put_u32 out (const u64 4) op)
+    (call opt_put_u32 out (const u64 8) code)
+    (call opt_put_u32 out (const u64 12) flags)
+    (let paddr (if (gt plen (const u64 0)) (bytes.data_addr ph) (const u64 0)))
+    (let raddr (if (gt rlen (const u64 0)) (bytes.data_addr rh) (const u64 0)))
+    (call opt_put_u64 out (const u64 16) paddr)
+    (call opt_put_u64 out (const u64 24) plen)
+    (call opt_put_u64 out (const u64 32) raddr)
+    (call opt_put_u64 out (const u64 40) rlen)
+    (return (const i64 1)))
+
+  (fn anws_conn_out_len
+    (params (conn i64)) (ret u64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (const u64 0))) (do))
+    (return (call ws_conn_out_len (call conn_ws conn))))
+
+  (fn anws_conn_out_read
+    (doc "Read and clear pending outbox bytes with two-phase caller buffer semantics.")
+    (params (conn i64) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (ptr.is_null out_len) (do (return (call rc_invalid))) (do))
+    (ptr.store out_len (const u64 0))
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null out) (gt cap (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (let n (call ws_conn_out_len (call conn_ws conn)))
+    (if (ptr.is_null out) (do
+      (if (eq n (const u64 0)) (do (return (const i64 0)))
+        (do (ptr.store out_len n) (return (call rc_small)))))
+      (do))
+    (if (lt cap n) (do
+      (ptr.store out_len n)
+      (return (call rc_small))) (do))
+    (let s (call ws_flush (call conn_ws conn)))
+    (return (call copy_from_string s out cap out_len)))
+
+  (fn conn_out_append
+    (params (conn i64) (frame string))
+    (ret unit) (effects alloc)
+    (if (gt (str.len frame) (const u64 0)) (do
+      (call ws_out_append (call conn_ws conn) frame))
+      (do))
+    (return (const unit)))
+
+  (fn anws_conn_send_text
+    (params (conn i64) (data (rawptr u8)) (len u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0))) (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
+    (let f (call ws_send_text (call conn_ws conn) s))
+    (if (eq (str.len f) (const u64 0)) (do (return (call rc_deflate))) (do))
+    (call conn_out_append conn f)
+    (return (const i64 0)))
+
+  (fn anws_conn_send_binary
+    (params (conn i64) (data (rawptr u8)) (len u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0))) (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
+    (let f (call ws_send_binary (call conn_ws conn) s))
+    (if (eq (str.len f) (const u64 0)) (do (return (call rc_deflate))) (do))
+    (call conn_out_append conn f)
+    (return (const i64 0)))
+
+  (fn anws_conn_send_ping
+    (params (conn i64) (data (rawptr u8)) (len u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0))) (do (return (call rc_invalid))) (do))
+    (if (gt len (const u64 125)) (do (return (call rc_invalid))) (do))
+    (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
+    (let f (call ws_send_ping (call conn_ws conn) s))
+    (if (eq (str.len f) (const u64 0)) (do (return (call rc_invalid))) (do))
+    (call conn_out_append conn f)
+    (return (const i64 0)))
+
+  (fn anws_conn_send_pong
+    (params (conn i64) (data (rawptr u8)) (len u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0))) (do (return (call rc_invalid))) (do))
+    (if (gt len (const u64 125)) (do (return (call rc_invalid))) (do))
+    (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
+    (let f (call ws_send_pong (call conn_ws conn) s))
+    (if (eq (str.len f) (const u64 0)) (do (return (call rc_invalid))) (do))
+    (call conn_out_append conn f)
+    (return (const i64 0)))
+
+  (fn anws_conn_send_close
+    (params (conn i64) (code u32) (reason (rawptr u8)) (reason_len u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null reason) (gt reason_len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt reason_len (const u64 123)) (do (return (call rc_invalid))) (do))
+    (let s (if (eq reason_len (const u64 0)) "" (call raw_str_view reason reason_len)))
+    (let f (call ws_send_close (call conn_ws conn) code s))
+    (if (eq (str.len f) (const u64 0)) (do (return (call rc_invalid))) (do))
+    (call conn_out_append conn f)
+    (return (const i64 0)))
+
+  (fn anws_conn_send_close_ex
+    (doc "Send close with an optional sans-IO close-handshake timeout (ms).")
+    (params (conn i64) (code u32) (reason (rawptr u8)) (reason_len u64)
+            (timeout_ms u64) (now_ms u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (let rc0 (call anws_conn_send_close conn code reason reason_len))
+    (if (ne rc0 (const i64 0)) (do (return rc0)) (do))
+    (let tmo (if (gt timeout_ms (const u64 0)) timeout_ms
+      (call c_rd conn (const u64 48))))
+    (if (gt tmo (const u64 0)) (do
+      (call c_wr conn (const u64 32) (add now_ms tmo))
+      (call c_wr conn (const u64 40) (const u64 1)))
+      (do))
+    (return (const i64 0)))
+
+  (fn anws_conn_tick
+    (doc "Advance sans-IO timers: returns 1 if a close timeout promoted close_sent to closed.")
+    (params (conn i64) (now_ms u64))
+    (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (eq (call c_rd conn (const u64 40)) (const u64 0)) (do (return (const i64 0))) (do))
+    (let dl (call c_rd conn (const u64 32)))
+    (if (lt now_ms dl) (do (return (const i64 0))) (do))
+    (call c_wr conn (const u64 40) (const u64 0))
+    (let st (call ws_conn_timeout_close (call conn_ws conn)))
+    (if (eq st (const u32 2)) (do (return (const i64 1))) (do))
+    (return (const i64 0)))
+
+  (fn anws_conn_set_mask_key
+    (doc "Supply the mask key (4 wire-order bytes) for the next client outbound frame.")
+    (params (conn i64) (key (rawptr u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (ptr.is_null key) (do (return (call rc_invalid))) (do))
+    (let a (ptr.to_u64 key))
+    (let k0 (cast wrap u32 (ptr.load (ptr.from_u64 u8 a))))
+    (let k1 (cast wrap u32 (ptr.load (ptr.from_u64 u8 (add a (const u64 1))))))
+    (let k2 (cast wrap u32 (ptr.load (ptr.from_u64 u8 (add a (const u64 2))))))
+    (let k3 (cast wrap u32 (ptr.load (ptr.from_u64 u8 (add a (const u64 3))))))
+    (let mk (bor (shl k0 (const u32 24)) (bor (shl k1 (const u32 16))
+                (bor (shl k2 (const u32 8)) k3))))
+    (let ok (call ws_conn_set_mask_key (call conn_ws conn) mk))
+    (if ok (do (return (const i64 0))) (do))
+    (return (call rc_invalid)))
+
+  (fn anws_conn_pause
+    (params (conn i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (call ws_conn_set_paused (call conn_ws conn) (const bool true))
+    (return (const i64 0)))
+
+  (fn anws_conn_resume
+    (params (conn i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (call ws_conn_set_paused (call conn_ws conn) (const bool false))
+    (return (const i64 0)))
+
+  (fn anws_conn_is_paused
+    (params (conn i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (call ws_conn_paused (call conn_ws conn)) (do (return (const i64 1))) (do))
+    (return (const i64 0)))
+
+  (fn anws_conn_send_begin
+    (doc "Begin a streaming text (1) or binary (2) message.")
+    (params (conn i64) (opcode u32)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ne opcode (const u32 1)) (ne opcode (const u32 2)))
+      (do (return (call rc_invalid))) (do))
+    (if (call ws_send_begin (call conn_ws conn) opcode) (do (return (const i64 0))) (do))
+    (return (call rc_invalid)))
+
+  (fn anws_conn_send_write
+    (doc "Stream a message chunk; emitted frames are appended to the outbox. Returns -5 (ANWS_RC_AGAIN) when the outbox is full.")
+    (params (conn i64) (data (rawptr u8)) (len u64)
+            (out_consumed (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed (const u64 0))) (do))
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (if (ge (call ws_conn_out_len (call conn_ws conn)) (const u64 1048576))
+      (do (return (call rc_again))) (do))
+    (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
+    (let f (call ws_send_write (call conn_ws conn) s))
+    (let st (call ws_conn_state (call conn_ws conn)))
+    (if (ne st (const u32 0)) (do
+      (if (eq st (const u32 3)) (do (return (call rc_deflate))) (do))
+      (return (call rc_invalid))) (do))
+    (call conn_out_append conn f)
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed len)) (do))
+    (return (const i64 0)))
+
+  (fn anws_conn_send_end
+    (params (conn i64)) (ret i64) (effects alloc) (export c)
+    (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
+    (let f (call ws_send_end (call conn_ws conn)))
+    (let st (call ws_conn_state (call conn_ws conn)))
+    (if (eq st (const u32 3)) (do (return (call rc_deflate))) (do))
+    (call conn_out_append conn f)
+    (return (const i64 0)))
+
+  ;; Streaming compression chunk helpers for raw zlib contexts.
+  (fn anws_deflate_ctx_compress_chunk
+    (doc "Compress one streaming chunk; finish=1 uses Z_SYNC_FLUSH and strips 00 00 ff ff.")
+    (params (ctx i64) (data (rawptr u8)) (len u64) (finish bool))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call dctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_zlib_len)) (do (return (call rc_invalid))) (do))
+    (let zc (call c_rd_i64 ctx (const u64 8)))
+    (let inh (call c_rd_i64 ctx (const u64 16)))
+    (let outh (call c_rd_i64 ctx (const u64 24)))
+    (if (or (le zc (const i64 0)) (or (le inh (const i64 0)) (le outh (const i64 0))))
+      (do (return (call rc_invalid))) (do))
+    (let tr (bytes.truncate inh (const u64 0)))
+    (if (gt len (const u64 0)) (do
+      (let ap (bytes.append_raw inh data len))
+      (if (not ap) (do (return (call rc_nomem))) (do))) (do))
+    (let bound (add (add len (shr len (const u64 3))) (const u64 512)))
+    (let rsv (bytes.reserve outh bound))
+    (if (not rsv) (do (return (call rc_nomem))) (do))
+    (let r (call deflate_stream_into zc inh outh finish))
+    (if (eq r (call u64_max)) (do
+      (call c_wr ctx (const u64 32) (const u64 0))
+      (return (call rc_deflate))) (do))
+    (if finish (do
+      (if (lt r (const u64 4)) (do
+        (call c_wr ctx (const u64 32) (const u64 0))
+        (return (call rc_deflate))) (do))
+      (let keep (sub r (const u64 4)))
+      (call c_wr ctx (const u64 32) keep)
+      (return (const i64 0)))
+      (do))
+    (call c_wr ctx (const u64 32) r)
+    (return (const i64 0)))
+
+  (fn anws_inflate_ctx_decompress_chunk
+    (doc "Inflate one streaming compressed fragment; finish=1 appends 00 00 ff ff internally.")
+    (params (ctx i64) (data (rawptr u8)) (len u64) (max_out_arg u64)
+            (finish bool))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call ictx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_zlib_len)) (do (return (call rc_invalid))) (do))
+    (let zc (call c_rd_i64 ctx (const u64 8)))
+    (let inh (call c_rd_i64 ctx (const u64 16)))
+    (let outh (call c_rd_i64 ctx (const u64 24)))
+    (if (or (le zc (const i64 0)) (or (le inh (const i64 0)) (le outh (const i64 0))))
+      (do (return (call rc_invalid))) (do))
+    (let max_out (if (eq max_out_arg (const u64 0)) (call default_max_out) max_out_arg))
+    (let tr (bytes.truncate inh (const u64 0)))
+    (if (gt len (const u64 0)) (do
+      (let ap (bytes.append_raw inh data len))
+      (if (not ap) (do (return (call rc_nomem))) (do))) (do))
+    (let r (call inflate_stream_into zc inh outh max_out finish))
+    (if (eq r (call u64_max)) (do
+      (call c_wr ctx (const u64 32) (const u64 0))
+      (return (call rc_deflate))) (do))
+    (call c_wr ctx (const u64 32) r)
+    (return (const i64 0)))
+
 )
