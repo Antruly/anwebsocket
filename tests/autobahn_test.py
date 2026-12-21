@@ -486,6 +486,25 @@ def t7_invalid_codes():
         check(len(errors(r["evs"])) == 1 and r["state"] == 3, "7.9 invalid close %d" % code)
 
 
+@case("7.13.1-7.13.2 undefined close codes (informational)")
+def t7_undefined_codes():
+    # Upstream 7.13.1/7.13.2 send close codes 5000 and 65535; the spec leaves
+    # the outcome undefined.  Our strict implementation rejects the invalid
+    # code with protocol error 1002 and queues a 1002 close reply, which is one
+    # of the behaviors Autobahn accepts as informational.
+    for code in (5000, 65535):
+        r = session(frame_close(code))
+        of = parse_frames(r["out"])
+        reply_ok = (len(of) == 1 and of[0]["opcode"] == 8 and
+                    len(of[0]["payload"]) >= 2 and
+                    struct.unpack("!H", of[0]["payload"][:2])[0] in
+                    (1000, 1002, code))
+        behavior_ok = ((len(errors(r["evs"])) == 1 and r["state"] == 3 and reply_ok) or
+                       (len(closes(r["evs"])) == 1 and r["state"] == 2 and reply_ok))
+        check(behavior_ok, "7.13 close code %d: evs=%r state=%r out=%r" %
+              (code, r["evs"], r["state"], of))
+
+
 # ---------------- 9.x large messages / limits ----------------
 @case("9.1/9.2 large unfragmented messages")
 def t9_large():
@@ -543,6 +562,76 @@ def t9_limits():
     bad64 = bytes([0x81, 0xff]) + struct.pack("!Q", 1) + KEY + mask_bytes(b"a", KEY)
     r = session(bad64)
     check(len(errors(r["evs"])) == 1, "64-bit length MSB rejected")
+
+
+# ---------------- 9.7/9.8 latency echo, 9.9 stream ----------------
+@case("9.7/9.8 text/binary RTT echo matrix")
+def t9_latency():
+    # Upstream Case9_7_X / Case9_8_X: 1000 messages for each of the six sizes
+    # (0,16,64,256,1024,4096), text or binary.  The Python port feeds the full
+    # burst and checks every completed message plus the server echo frames.
+    sizes = (0, 16, 64, 256, 1024, 4096)
+    for binary in (False, True):
+        for size in sizes:
+            payload = (b"\xfe" if binary else b"*") * size
+            mk = bytes.fromhex("37fa213d")
+            if binary:
+                fr = frame_binary(payload, mask=mk)
+                send_cmd = "send-binary"
+            else:
+                fr = frame_text(payload, mask=mk)
+                send_cmd = "send-text"
+            stream = fr * 1000
+            # Feed in 64 KiB chunks (arbitrary chunking) in one session, then
+            # request 1000 server echoes for this burst.
+            chunks = [stream[i:i + 65536] for i in range(0, len(stream), 65536)]
+            cmds = ["open 0 0"]
+            cmds += ["recv 0 " + hx(c) for c in chunks]
+            cmds += ["events 0", "state 0"]
+            lines = run_cli(cmds)
+            evs = []
+            state = None
+            for l in lines:
+                if l.startswith("EV "):
+                    parts = l.split(" ")
+                    evs.append((int(parts[1]), int(parts[2]), int(parts[3]),
+                                int(parts[4]),
+                                unhex(parts[5] if len(parts) > 5 else ""),
+                                unhex(parts[6] if len(parts) > 6 else "")))
+                elif l.startswith("STATE "):
+                    state = int(l.split()[1])
+            comp = [e[4] for e in evs if e[0] == 3]
+            ok = (state == 0 and len(comp) == 1000 and
+                  all(len(x) == size for x in comp) and
+                  (size == 0 or (comp[0] == payload and comp[-1] == payload)) and
+                  not any(e[0] == 7 for e in evs))
+            # Echo all 1000 messages and verify server frame count and content.
+            if ok:
+                echo_cmds = ["open 0 0"] + [f"{send_cmd} 0 {hx(payload)}" for _ in range(1000)]
+                elines = run_cli(echo_cmds)
+                eframes = [unhex(l.split()[1]) for l in elines if l.startswith("FRAME ")]
+                parsed = [parse_frames(f) for f in eframes]
+                ok = (len(parsed) == 1000 and
+                      all(len(p) == 1 and p[0]["opcode"] == (2 if binary else 1) and
+                          p[0]["payload"] == payload and p[0]["fin"] for p in parsed))
+            check(ok, "9.%d size=%d binary=%s echo" % (8 if binary else 7, size, binary))
+
+
+@case("9.9 streaming 4 KiB frames (upstream disabled case)")
+def t9_9_stream():
+    # Upstream Case9_9_1 is commented out of Cases in case/__init__.py: it
+    # sends an unbounded producer of 4 KiB frames for 3 seconds.  This bounded
+    # wire port sends 1024 fragments of 4 KiB (4 MiB text message) and checks
+    # incremental fragment events and final reassembly.
+    KEY = b"\x37\xfa\x21\x3d"
+    part = b"*" * 4096
+    frames = [frame_text(part, fin=False)] + [
+        frame(0, part, fin=(i == 1023), mask=KEY) for i in range(1, 1024)]
+    r = session(frames)
+    frags = [e for e in r["evs"] if e["kind"] == 2]
+    check(completes(r["evs"]) == [part * 1024], "9.9 final message reassembled")
+    check(len(frags) == 1024, "9.9 1024 fragment events")
+    check(not errors(r["evs"]) and r["state"] == 0, "9.9 clean stream state")
 
 
 # ---------------- 10.x auto-fragment ----------------
