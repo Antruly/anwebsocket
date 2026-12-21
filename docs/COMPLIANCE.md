@@ -297,18 +297,30 @@ AnLang semantics:
 
 - Incremental parsing uses `parse_frame` (roles, RSV1/non-minimal flags,
   mask-direction, control-frame, reserved-opcode, non-minimal-length and
-  64-bit-MSB checks) and copies the unmasked payload into an owned result.
-  `max_frame_size` is enforced when the complete frame header (including any
-  mask key) is available, matching `parse_frame`; tests feed only an oversized
-  header to verify the error precedes payload delivery.
-- Frame building reuses `append_frame_string`/`encode_frame` header and
-  masking logic; tests compare built bytes with `wslib.frame` and the CLI
-  `conn_encode_frame` output (masked client and unmasked server frames).
+  64-bit-MSB checks). The one-shot parser copies the call bytes and the
+  unmasked payload into an owned result handle; the reusable
+  `anws_ctx_new/feed/step` context copies each feed once into a reusable
+  pending buffer and copies/unmasks each payload into a reusable payload
+  buffer with no steady-state per-frame allocation. `max_frame_size` is
+  enforced when the complete frame header (including any mask key) is
+  available, matching `parse_frame`; tests feed only an oversized header to
+  verify the error precedes payload delivery. Reusable-context tests cover
+  byte-wise feeds, multi-frame consumed accounting, every-cut split
+  invariance, sticky errors and reset.
+- Frame building uses the RFC 6455 minimal-length/minimal-rule header logic
+  and masking semantics validated against `encode_frame`/`conn_encode_frame`:
+  `anws_build_frame` writes the header directly into the caller buffer, views
+  the payload zero-copy and applies the mask with the bytes-handle SIMD XOR
+  pattern helper (no temporary allocations); tests compare built bytes with
+  `wslib.frame` and the CLI output for masked/unmasked frames, RSV bits,
+  lengths 0..70000 and an unaligned output/payload/key matrix.
 - `anws_mask_inplace` uses the raw-pointer word-XOR path in `src/mask.anl` and
   is cross-checked against the Python reference for zero/arbitrary keys,
   lengths 0..1000 and key-cycle offsets on unaligned buffers.
-- `anws_utf8_validate`/`_ex` use `utf8val.feed_bytes` (strict RFC 3629 with
-  `bad_off` reporting) and are checked against the `UTF8_VECTORS` corpus.
+- `anws_utf8_validate`/`_ex` and `anws_utf8_ctx_validate`/`_ex` use
+  `utf8val.feed_bytes` (strict RFC 3629 with `bad_off` reporting) over a
+  zero-copy view of caller memory and are checked against the `UTF8_VECTORS`
+  corpus and SIMD-block boundary cases.
 - `anws_close_parse`/`_build` use `parse_close_payload`/`encode_close_payload`
   (empty/1-byte payload rules, valid/invalid close codes, UTF-8 reason,
   code-0 empty build).
@@ -317,8 +329,11 @@ AnLang semantics:
   takeover/no-context-takeover, bounded inflate); tests decode C ABI streams
   with an independent Python zlib object and compare compressed frames with
   the existing CLI connection compression path.
-- `tests/capi_smoke.py` (559 checks, including 181 ported Autobahn/vector cases
-  and every-single-cut split invariance) and `tests/capi_c_smoke.c` (65
-  checks) pass. The C ABI is frame-level only: handshake and connection state
-  machine APIs remain AnLang-only, and `anws_utf8_validate`/parser inputs are
-  copied as documented.
+- `tests/capi_smoke.py` (736 checks, including 181 ported Autobahn/vector
+  cases, reusable parser/UTF-8 context coverage and every-single-cut split
+  invariance) and `tests/capi_c_smoke.c` (101 checks) pass. The C ABI is
+  frame-level only: handshake and connection state machine APIs remain
+  AnLang-only; parser feeds copy input into parser/context buffers, while
+  UTF-8 validation and frame building read caller buffers directly as
+  documented. Zero-copy views rely on the documented `{data, len, cap}` bytes
+  handle layout.

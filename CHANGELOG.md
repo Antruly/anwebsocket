@@ -9,7 +9,7 @@ Commits; while pre-1.0, releases increment the minor version.
 ### Added
 
 - C ABI shared library (`make lib` -> `build/libanwebsocket.so`;
-  `include/anwebsocket.h`, `src/capi.anl`) exporting 46 `anws_` symbols:
+  `include/anwebsocket.h`, `src/capi.anl`) exporting 62 `anws_` symbols:
   incremental frame parser handles (`anws_parser_new/new_ex/free/reset/execute/
   take_result/error/max_frame_size`) with role/RSV1/non-minimal flags and
   header-time `max_frame_size` checks, opaque result handles
@@ -24,14 +24,29 @@ Commits; while pre-1.0, releases increment the minor version.
   extension_header`). `scripts/build_lib.sh` emits LLVM IR with
   `anlangc ffi-emit-llvm`, links a PIC/hidden FFI bridge object and the static
   AnLang runtime; `ldd` depends on libc/libm/libz/libcrypto. Added
-  `tests/capi_smoke.py` (559 checks; includes 181 ported Autobahn/vector cases,
-  split invariance, buffer semantics and external-zlib compression checks),
-  `tests/capi_c_smoke.c` (65 checks), `make lib`, `make capi-smoke`,
+  `tests/capi_smoke.py` (736 checks; includes reusable parser/UTF-8 context
+  coverage, 181 ported Autobahn/vector cases, split invariance, buffer
+  semantics and external-zlib compression checks),
+  `tests/capi_c_smoke.c` (101 checks), `make lib`, `make capi-smoke`,
   `make capi-test`, and `make bench-capi` (`tests/bench/bench_capi.cpp`/`.py`)
-  comparing the C ABI with libuvcpp's parser, uWebSockets UTF-8 validation and
-  direct zlib (a C ABI microbenchmark, not an HttpArena result). Documented in
-  `docs/C_API.md` with ownership, error codes, threading/`dlmopen` isolation,
-  libuvcpp adapter notes and limitations.
+  comparing one-shot and reusable-context C ABI lanes with libuvcpp's parser,
+  uWebSockets UTF-8 validation and direct zlib (a C ABI microbenchmark, not an
+  HttpArena result). Documented in `docs/C_API.md` with ownership, error codes,
+  threading/`dlmopen` isolation, libuvcpp adapter notes and limitations.
+- Reusable C ABI parser/UTF-8 contexts and fast paths: `anws_ctx_new/new_ex/
+  free/reset/max_frame_size/error/feed/step/info/payload_ptr/payload_copy/
+  mask_key` reuse pending and payload buffers with zero steady-state frame
+  allocation, `anws_frame_info` snapshots, sticky errors and header-time
+  `max_frame_size`; allocation-free `anws_build_frame` writes headers directly
+  and copies/masks caller payloads in place; `anws_utf8_validate/_ex` and
+  `anws_utf8_ctx_*` validate a zero-copy caller view with the SIMD validator;
+  compression input uses a zero-copy stack `bytes`-handle mirror and reuses
+  output capacity. `make bench-capi` now runs 3 passes x 9 alternating rounds
+  with host load and median/min output plus `LD_BIND_NOW` Callgrind Ir. On
+  core 0 the reusable/fast lanes reach 2.35x libuvcpp on `frame_parse_small`,
+  5.66x on `frame_build_256`, 3.45x uWebSockets on `text_utf8_1k` and 2.16x
+  on `text_utf8_64k`; mask stays 7.2x/10.2x and `permessage_deflate_4k` is
+  1.00x with zlib (95.5% of Ir is zlib).
 - Repository rules and documentation aligned with the AnLang repositories:
   `README.md` / `README.zh-CN.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
   `SECURITY.md`, `GOVERNANCE.md`, `DISCLAIMER.md`, `AGENTS.md`,

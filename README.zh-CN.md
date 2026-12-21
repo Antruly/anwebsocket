@@ -213,6 +213,20 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
   调用内直接写入预分配的 bytes 句柄（高压缩比消息超出预估容量时回退到上下文
   缓冲）。基准热路径 deflate/inflate 各一次 FFI 调用，无逐次拷贝或分配。
 
+### C ABI 共享库
+
+`make lib` 由 `src/capi.anl` 与 `include/anwebsocket.h` 构建
+`build/libanwebsocket.so`，导出 62 个 `anws_` 前缀符号：一次性解析器/结果句柄、
+可复用解析器上下文（`anws_ctx_new/new_ex/free/reset/feed/step/info/
+payload_ptr/payload_copy/mask_key`，复用待处理/载荷缓冲，稳态逐帧零分配，
+`anws_frame_info` 快照，头完整时检查 `max_frame_size`）、零分配帧构建
+`anws_build_frame`、零拷贝 `anws_mask_inplace`、零拷贝 SIMD UTF-8 校验
+（`anws_utf8_validate/_ex` 与 `anws_utf8_ctx_*`）、close 载荷辅助、原始
+deflate/inflate 与 permessage-deflate 上下文。句柄均为单线程对象；解析器
+`feed`/一次性 `execute` 会拷贝输入，UTF-8/构建/掩码直接访问调用方缓冲，上下文
+载荷指针在下次 feed/step/reset/free 前有效。API 细节、所有权、线程隔离、
+libuvcpp 适配与微基准见 [docs/C_API.md](docs/C_API.md)。
+
 ## 测试 CLI
 
 `build/anwebsocket` 从 stdin 读取按行分隔的命令（二进制值用 hex）：
@@ -252,8 +266,8 @@ free <slot>
 | `tests/compression_test.py` | 13 通过，0 失败（RFC 7692，含外部 zlib 解码校验） |
 | `tests/split_test.py` | 20 通过，0 失败（5227 个切分会话及 recv-bytes 对照） |
 | `tests/fuzz_test.py` | 9 项检查通过，0 失败（2930 条随机/变异/合法流） |
-| `tests/capi_smoke.py` | 559 通过，0 失败（ctypes 调 C ABI；含 181 个移植 Autobahn/向量用例） |
-| `tests/capi_c_smoke.c` | 65 项检查通过（C11 链接/ABI smoke） |
+| `tests/capi_smoke.py` | 736 通过，0 失败（ctypes 调 C ABI；含可复用解析/UTF-8 上下文与 181 个移植 Autobahn/向量用例） |
+| `tests/capi_c_smoke.c` | 101 项检查通过（C11 链接/ABI smoke） |
 
 RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（包括未运行上游
 Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
@@ -286,10 +300,12 @@ C AVX2 参考中位数并接近其最小样本，在该硬件上不可达。第�
 最顶实现 30%）**未测量/未达到**（未构建运行 Proa/ntex/tako 等框架）。各负载峰值
 RSS 均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
-另有独立的 C ABI 微基准（`make bench-capi`），对比经
-`libanwebsocket.so` 的 C 调用与 libuvcpp 自有解析器、uWebSockets UTF-8 校验
-和直接 zlib；它计入文档所述的 C ABI 输入拷贝，不是 HttpArena 端到端结果。
-微基准表见 [docs/C_API.md](docs/C_API.md)。
+另有独立的 C ABI 微基准（`make bench-capi`），对比一次性与可复用上下文
+C 调用、libuvcpp 自有解析器、uWebSockets UTF-8 校验和直接 zlib。3×9 轮核心 0
+绑核结果中，可复用/快路径相对参考为：`frame_parse_small` 2.35×、
+`frame_build_256` 5.66×、`text_utf8_1k` 3.45×、`text_utf8_64k` 2.16×；掩码保持
+7.2×/10.2×；`permessage_deflate_4k` 为 1.00×（Ir 的 95.5% 为 zlib 本身）。
+完整表格、宿主负载、Ir 与拷贝口径见 [docs/C_API.md](docs/C_API.md)。
 
 ## 贡献与许可
 

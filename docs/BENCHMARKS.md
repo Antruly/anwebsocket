@@ -311,31 +311,39 @@ interop behavior remain covered by the compression suite.
 ## C ABI microbenchmark (not an HttpArena result)
 
 `make bench-capi` builds `tests/bench/bench_capi.cpp` and runs
-`tests/bench/bench_capi.py`, comparing C calls through
-`build/libanwebsocket.so` with libuvcpp's read-only `uvcpp_ws_parser.cpp`
-(mask/parse/build), uWebSockets `isValidUtf8` (UTF-8) and direct zlib raw
-deflate/inflate at the same level 3 / memLevel 4 settings (4 KiB message
-roundtrip). Nine alternating rounds on core 0, median ns/op; Callgrind Ir/op
-is collected inside the measured helper (parse: one 64-frame block / 64). The
-anwebsocket lane includes the documented C ABI input copies and result/context
-handle overhead; these numbers are not HttpArena or end-to-end libuvcpp
-results. Full table and interpretation: [C_API.md](C_API.md#microbenchmark-not-an-httparena-result).
+`tests/bench/bench_capi.py`, comparing one-shot C ABI calls (`anws`) and
+reusable parser/UTF-8 context lanes (`anws_ctx`, plus the allocation-free
+`anws_build_frame` fast path) through `build/libanwebsocket.so` with
+libuvcpp's read-only `uvcpp_ws_parser.cpp` (mask/parse/build), uWebSockets
+`isValidUtf8` (UTF-8) and direct zlib raw deflate/inflate at the same level 3
+/ memLevel 4 settings (4 KiB message roundtrip). The reported run uses
+`PASSES=3 ROUNDS=9` (27 samples/lane, alternating order) pinned to core 0,
+median/min ns/op, and records host load (`4.16 5.04 5.24` -> `4.41 5.03
+5.23`). Callgrind Ir/op is collected inside the measured helper with
+`LD_BIND_NOW=1` (parse: one 64-frame block / 64; deflate: 10 calls / 10 to
+exclude one-time lazy zlib child-context setup). The `anws_ctx` lanes copy
+input once per feed into the context pending buffer (build/UTF-8 read caller
+memory zero-copy); these numbers are not HttpArena or end-to-end libuvcpp
+results. Full table, historical baseline, target verdicts and floor evidence:
+[C_API.md](C_API.md#microbenchmark-not-an-httparena-result).
 
-| workload | unit | anws ns/op | ref ns/op | ref/anws | anws Ir/op | ref Ir/op | ref |
+| workload | unit | anws_ctx/new ns/op | ref ns/op | new ref/anws | new Ir/op | ref Ir/op | ref |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 59.73 | 471.17 | 7.89x | 1137 | 2530 | uvcpp |
-| mask_unmask_64k | bytes | 2965.09 | 30213.62 | 10.19x | 19281 | 155746 | uvcpp |
-| frame_parse_small | frames | 119.60 | 71.68 | 0.60x | 1493 | 726 | uvcpp |
-| frame_build_256 | frames | 134.71 | 115.14 | 0.85x | 7153 | 993 | uvcpp |
-| text_utf8_1k | bytes | 82.10 | 56.66 | 0.69x | 4927 | 672 | uws |
-| text_utf8_64k | bytes | 3286.28 | 3344.17 | 1.02x | 77934 | 40992 | uws |
-| permessage_deflate_4k | messages | 8170.05 | 7647.62 | 0.94x | 96750 | 70353 | zlib |
+| mask_unmask_1k | bytes | 50.44 (anws) | 363.99 | 7.22x | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 2167.55 (anws) | 22036.05 | 10.17x | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 22.27 | 52.23 | 2.35x | 334 | 713 | uvcpp |
+| frame_build_256 | frames | 15.36 | 86.99 | 5.66x | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 15.36 | 53.07 | 3.45x | 272 | 672 | uws |
+| text_utf8_64k | bytes | 986.33 | 2134.45 | 2.16x | 7832 | 40992 | uws |
+| permessage_deflate_4k | messages | 6127.66 (anws) | 6108.73 | 1.00x | 46010 | 43923 | zlib |
 
-The parse/build/UTF-8 lanes pay documented C ABI input copies and result
-handle allocation/free; mask uses the word-XOR raw-pointer path (8–10x faster
-than libuvcpp's scalar loop, slower than the bytes-handle AVX2 path). Deflate
-overhead over direct zlib with matching settings is ~10–15% (mostly staging
-buffer copies and PMD dispatch).
+The previous table (119.60 ns parse at 0.60x, 134.71 ns build at 0.85x,
+82.10 ns UTF-8 1k at 0.69x, 0.94x deflate) is retained in
+[C_API.md](C_API.md#historical-baseline-before-reusable-contextfast-paths).
+Deflate is at the zlib floor: 95.5% of the Ir count is zlib's own
+DEFLATE/INFLATE work, so a zero-cost wrapper caps at ~1.05x versus the same
+settings. Masking remains bandwidth-bound at 7.2x/10.2x faster than libuvcpp's
+scalar loop.
 
 ## Reproduce
 

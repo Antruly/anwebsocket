@@ -237,7 +237,7 @@ These modules are usable directly:
 [`include/anwebsocket.h`](include/anwebsocket.h). `scripts/build_lib.sh` emits
 LLVM IR with `anlangc ffi-emit-llvm`, compiles the PIC/hidden FFI bridge
 object and links the AnLang runtime statically; `ldd` depends only on libc,
-libm, libz and libcrypto. All 46 exported symbols use the `anws_` prefix and
+libm, libz and libcrypto. All 62 exported symbols use the `anws_` prefix and
 cover:
 
 - incremental frame parsing (`anws_parser_new/new_ex/free/reset/execute/
@@ -246,11 +246,17 @@ cover:
   consumed loops, roles/flags (`ANWS_ROLE_*`, RSV1/non-minimal flags) and
   opaque result handles (`anws_result_*`) exposing FIN/RSV/opcode/masked/
   mask_key/payload pointer or two-phase copy;
-- frame building (`anws_frame_wire_size`, `anws_build_frame` for masked/
-  unmasked frames with RSV bits, byte-identical to the existing encoding path
-  for normal frames) and zero-copy in-place masking (`anws_mask_inplace` with
-  offset);
-- strict UTF-8 validation (`anws_utf8_validate`/`_ex` with error offset) and
+- reusable parser context (`anws_ctx_new/new_ex/free/reset/max_frame_size/
+  error/feed/step/info/payload_ptr/payload_copy/mask_key`) with a reusable
+  pending buffer, reusable unmasked payload buffer, `anws_frame_info`
+  snapshots, sticky errors, header-time `max_frame_size`, and no per-frame
+  allocation in steady state;
+- allocation-free frame building (`anws_frame_wire_size`, `anws_build_frame`
+  writing the header directly and copying/masking the payload in place;
+  byte-identical to the existing encoding path for normal frames) and
+  zero-copy in-place masking (`anws_mask_inplace` with offset);
+- strict zero-copy UTF-8 validation (`anws_utf8_validate`/`_ex` with error
+  offset, plus reusable `anws_utf8_ctx_new/free/validate/validate_ex`) and
   close payload parse/build (`anws_close_parse`/`anws_close_build`);
 - zlib context APIs (`anws_deflate_ctx_*`, `anws_inflate_ctx_*`) and
   permessage-deflate helpers (`anws_pmd_new/free/compress/decompress/
@@ -261,9 +267,12 @@ cover:
 Handles are single-threaded; the AnLang runtime keeps process-global
 allocation state without a lock, so synchronize calls externally or isolate
 runtimes per thread (`dlmopen`/separate `.so` copies, documented but not
-exercised by the test suite). Inputs are copied by the C ABI except for
-`anws_mask_inplace` and context output pointers. API details, ownership,
-limits and libuvcpp adapter notes are in [docs/C_API.md](docs/C_API.md).
+exercised by the test suite). Parser feeds copy input once into the parser or
+reusable context buffer; stable-state `anws_ctx_step` payloads live in the
+context until the next feed/step/reset/free; UTF-8 validation, frame building
+and `anws_mask_inplace` are zero-copy over caller buffers; compression output
+pointers reference context-owned memory. API details, ownership, limits and
+libuvcpp adapter notes are in [docs/C_API.md](docs/C_API.md).
 
 ## Test CLI
 
@@ -305,8 +314,8 @@ Latest local run (`make build` and the Python suites):
 | `tests/compression_test.py` | 13 passed, 0 failed (RFC 7692, external zlib decode) |
 | `tests/split_test.py` | 20 passed, 0 failed (5227 split sessions plus recv-bytes sweep) |
 | `tests/fuzz_test.py` | 9 checks passed, 0 failed (2930 random/mutated/valid streams) |
-| `tests/capi_smoke.py` | 559 passed, 0 failed (C ABI via ctypes; 181 ported Autobahn/vector cases) |
-| `tests/capi_c_smoke.c` | 65 checks PASS (C11 link/ABI smoke) |
+| `tests/capi_smoke.py` | 736 passed, 0 failed (C ABI via ctypes; reusable parser/UTF-8 contexts; 181 ported Autobahn/vector cases) |
+| `tests/capi_c_smoke.c` | 101 checks PASS (C11 link/ABI smoke) |
 
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for RFC clause mapping, Autobahn
 coverage details, negotiation semantics and known limitations (including the
@@ -346,10 +355,14 @@ measured/achieved**; no leaderboard frameworks were run. Peak RSS is lower for
 anwebsocket on every workload (see `docs/BENCHMARKS.md`). Remaining gaps and
 missing primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
-A separate C ABI microbenchmark (`make bench-capi`) compares C calls through
-`libanwebsocket.so` with libuvcpp's own parser, uWebSockets UTF-8 validation
-and direct zlib; it includes the documented C ABI input copies and is not an
-HttpArena result. See the microbenchmark table in
+A separate C ABI microbenchmark (`make bench-capi`) compares one-shot and
+reusable-context C calls through `libanwebsocket.so` with libuvcpp's own
+parser, uWebSockets UTF-8 validation and direct zlib. In the 3x9-round run on
+core 0, the reusable/fast lanes are 2.35x faster than libuvcpp for
+`frame_parse_small`, 5.66x for `frame_build_256`, 3.45x than uWebSockets for
+`text_utf8_1k` and 2.16x for `text_utf8_64k`; mask stays 7.2x/10.2x and
+`permessage_deflate_4k` is 1.00x with direct zlib (95.5% of its Ir is zlib).
+See the full table, host load, Ir and copy semantics in
 [docs/C_API.md](docs/C_API.md).
 
 ## Contributing and licence

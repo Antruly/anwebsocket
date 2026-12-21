@@ -6,14 +6,19 @@ masking, UTF-8 validation, close payload helpers and RFC 7692
 permessage-deflate message compression without embedding the AnLang
 toolchain. The wrapper lives in [`src/capi.anl`](../src/capi.anl)
 (`(module anwebsocket.capi)`); public declarations are in
-[`include/anwebsocket.h`](../include/anwebsocket.h). All 46 exported symbols
+[`include/anwebsocket.h`](../include/anwebsocket.h). All 62 exported symbols
 use the `anws_` prefix.
 
 Scope: Linux ELF x86-64 (System V ABI), 64-bit `size_t`/`uint64_t`. The parser
-uses the same `parse_frame`, `append_frame_string`, `mask_inplace_raw`,
-`utf8val`, close-payload and `deflate.anl`/bridge paths as the AnLang API; this
-layer adds opaque handles, input copies, caller-buffer copies and error names.
-It performs no socket, TCP, event-loop or server work.
+and reusable parser context use the same `parse_frame` validation as the
+AnLang API; frame building writes the RFC 6455 header directly into the caller
+buffer and copies/masks the payload without temporary allocations (`bytes` view
+helpers, cross-checked byte-for-byte against `wslib.frame` and the CLI
+encoder); UTF-8 validation runs `utf8val`'s strict SIMD validator over a
+zero-copy view of the caller buffer; close-payload and compression helpers wrap
+`parse_close_payload`/`encode_close_payload` and `deflate.anl`/the bridge. The
+layer adds opaque handles, caller-buffer copies where documented and error
+names. It performs no socket, TCP, event-loop or server work.
 
 ## Build and link
 
@@ -45,7 +50,7 @@ bridge, so the script:
 
 `RUNTIME_LIB` can override the runtime archive probe (next to `anlangc`,
 `build/libanlangrt.a`, or the workspace compiler build). The bridge symbols are
-hidden; `nm -D --defined-only build/libanwebsocket.so` lists only the 46
+hidden; `nm -D --defined-only build/libanwebsocket.so` lists only the 62
 `anws_*` ABI functions and `ldd` depends on `libc.so.6`, `libm.so.6`,
 `libz.so.1` and `libcrypto.so.3` (the AnLang runtime is linked statically).
 
@@ -69,6 +74,17 @@ not be used concurrently from multiple threads.
   handle. `anws_parser_free()` releases everything; `anws_parser_reset()`
   clears buffered bytes, error state and any untaken result while keeping the
   max-frame/role/flags configuration. `parser <= 0` is a no-op for free.
+- `anws_pctx` (created by `anws_ctx_new/_new_ex`, returned as `anws_pctx`, a
+  64-bit opaque handle) owns one reusable pending-input buffer, one reusable
+  unmasked-payload buffer and the last result snapshot. Buffers only grow when
+  the working set grows; steady-state frames allocate nothing. `anws_ctx_free`
+  releases everything (`<= 0` no-op); `anws_ctx_reset` clears pending bytes,
+  sticky error state and the stored result while keeping buffers and
+  configuration. The handle is single-threaded like the other handles.
+- `anws_utf8_ctx` is a reusable UTF-8 validation handle. It keeps no per-call
+  buffers: validation uses a zero-copy view of the caller buffer and the same
+  strict SIMD validator as the one-shot call. It is single-threaded and
+  `<= 0` is a no-op for free.
 - `anws_parser_execute()` copies consumed input. On `ANWS_FRAME_READY`, call
   `anws_parser_take_result()` to transfer an `anws_result` handle to the
   caller; it returns `0` when no result is ready and `-1` for an invalid
@@ -213,6 +229,85 @@ int64_t anws_result_payload_copy(anws_result result, uint8_t *out,
 unmasked); `frame_len` is the wire size consumed (`header_len + payload_len`);
 `payload` is the unmasked payload copy owned by the result.
 
+### Reusable parser context
+
+The one-shot `anws_parser_*` API keeps its existing copy-per-execute and
+result-handle semantics. For per-frame latency and zero steady-state
+allocation, use the reusable context API:
+
+```c
+typedef struct anws_frame_info {
+    uint64_t fin;
+    uint64_t rsv1;
+    uint64_t rsv2;
+    uint64_t rsv3;
+    uint64_t opcode;
+    uint64_t masked;
+    uint64_t header_len;
+    uint64_t payload_len;
+    uint64_t frame_len;
+    uint64_t mask_key;      /* wire-order key in the low 32 bits */
+    const uint8_t *payload; /* context-owned copy, NULL when payload_len == 0 */
+} anws_frame_info;
+
+anws_pctx anws_ctx_new(uint64_t max_frame_size);
+anws_pctx anws_ctx_new_ex(uint64_t max_frame_size, uint32_t role,
+                          uint32_t flags);
+void anws_ctx_free(anws_pctx ctx);
+int64_t anws_ctx_reset(anws_pctx ctx);
+uint64_t anws_ctx_max_frame_size(anws_pctx ctx);
+int64_t anws_ctx_error(anws_pctx ctx);
+int64_t anws_ctx_feed(anws_pctx ctx, const uint8_t *data, size_t len,
+                      size_t *out_consumed);
+int64_t anws_ctx_step(anws_pctx ctx, anws_frame_info *out,
+                      size_t *out_consumed);
+int64_t anws_ctx_info(anws_pctx ctx, anws_frame_info *out);
+const uint8_t *anws_ctx_payload_ptr(anws_pctx ctx);
+int64_t anws_ctx_payload_copy(anws_pctx ctx, uint8_t *out, size_t cap,
+                              size_t *out_len);
+int64_t anws_ctx_mask_key(anws_pctx ctx, uint8_t *out);
+```
+
+`anws_ctx_new(max_frame_size)` is the strict server parser (`role=0`,
+`flags=0`); `anws_ctx_new_ex` accepts the same role/flag values as
+`anws_parser_new_ex`. `max_frame_size` is checked once the complete frame
+header (including any mask key) is buffered, before payload bytes are awaited,
+matching the one-shot parser.
+
+- `anws_ctx_feed(ctx, data, len, out_consumed)` appends a copy of
+  `data[0..len)` to the context's reusable pending buffer (`*out_consumed` is
+  `len` on success; optional). Partial trailing frames are preserved and
+  compacted on the next feed. It returns `ANWS_RC_OK` (0) or a negative
+  `ANWS_RC_*` error. In the sticky error state it accepts no bytes and returns
+  `ANWS_RC_OK` with `*out_consumed = 0` until reset/free.
+- `anws_ctx_step(ctx, out, out_consumed)` parses at most one frame from the
+  pending buffer:
+  - `ANWS_NEED_MORE` (0): not enough bytes for a complete frame; the bytes stay
+    pending and `*out_consumed = 0`.
+  - `ANWS_FRAME_READY` (1): one frame was removed from the pending buffer,
+    its payload was copied (and unmasked when masked) into the context's
+    reusable payload buffer, `*out_consumed = frame_len`, and `out` (if
+    non-NULL) is filled with the snapshot. Multiple frames from one feed are
+    drained by calling `step` until `ANWS_NEED_MORE`.
+  - `ANWS_ERROR` (2): a header/protocol error was found; pending bytes are
+    discarded, `*out_consumed` is the discarded byte count on the transition
+    and 0 on subsequent calls, `anws_ctx_error()` holds the `ANWS_ERR_*` code,
+    and the error is sticky until `anws_ctx_reset()`.
+  - Negative returns are `ANWS_RC_INVALID_ARGUMENT` / `ANWS_RC_NO_MEMORY`.
+- `anws_ctx_info(ctx, out)` fills the snapshot of the most recently completed
+  frame (returns `-1` if no frame is ready or `out` is NULL); scalar/pointer
+  accessors mirror `anws_result_*`: `anws_ctx_payload_ptr` (NULL for an empty
+  payload or before a frame), `anws_ctx_payload_copy` (same two-phase buffer
+  semantics), `anws_ctx_mask_key` (4 wire-order bytes into `out[4]`).
+- Lifetime: `anws_ctx_feed` never retains the caller buffer. The payload
+  pointer in `anws_frame_info` / `anws_ctx_payload_ptr()` refers to
+  context-owned memory valid until the next `anws_ctx_feed`, `anws_ctx_step`,
+  `anws_ctx_reset` or `anws_ctx_free` on the same context. The payload is a
+  private unmasked copy; callers may modify or free their input immediately
+  after `feed` returns.
+- As with the one-shot API, arbitrary positive handles are not validated
+  beyond the magic check; corrupted/freed handles are undefined behavior.
+
 ## Frame building and masking
 
 ```c
@@ -230,9 +325,18 @@ one frame with minimal length encoding: `mask_key == NULL` produces an unmasked
 server-style frame; non-NULL points to four key bytes and masks the payload.
 `rsv_bits` sets RSV1/2/3 independently (ORed into byte 0). It returns the
 written byte count (> 0) or `ANWS_RC_INVALID_ARGUMENT` / `ANWS_RC_NO_MEMORY` /
-`ANWS_RC_BUFFER_TOO_SMALL`. For RSV1=0 and matching opcode/fin the output is
-byte-identical to `conn_encode_frame`/`encode_frame` (covered by tests against
-the CLI frame output, including masked client frames).
+`ANWS_RC_BUFFER_TOO_SMALL`.
+
+The builder is allocation-free: it validates the arguments, writes the header
+(including the optional wire-order mask key) directly into `out`, then copies
+the payload with a zero-copy view of the caller's payload and applies the
+4-byte mask with the SIMD pattern XOR helper (`bytes.copy_from_str_unchecked`
++ `bytes.xor_pattern_unchecked` over the documented `{data,len,cap}` bytes
+layout; the input and output pointers may be unaligned). No temporary
+payload/serialisation buffers or handles are allocated. For RSV1=0 and matching
+opcode/fin the output is byte-identical to `conn_encode_frame`/`encode_frame`
+(covered by tests against the CLI frame output, including masked client frames
+and an unaligned output/payload/key matrix).
 
 `anws_mask_inplace` XORs caller memory in place with a repeating 4-byte key;
 `offset` is the starting byte offset in the key cycle. It uses the
@@ -253,9 +357,21 @@ UTF-8, `0` for invalid/incomplete input, `ANWS_RC_INVALID_ARGUMENT` for `NULL`
 data with `len > 0` (or oversized input), and `ANWS_RC_NO_MEMORY` on
 allocation failure. `anws_utf8_validate_ex` stores `feed_bytes`'s absolute
 `bad_off` (0 when valid or when the input is only a truncated trailing
-sequence). The C ABI copies the input into an AnLang `bytes` handle before
-validation; there is no raw-pointer string view primitive in the current
-AnLang runtime, so this call includes one input copy.
+sequence).
+
+Validation is zero-copy and allocation-free in steady state: a stack
+`bytes`-handle mirror over caller memory supplies a zero-copy string view to
+`feed_bytes`' SIMD ASCII fast path (the caller buffer is never retained or
+modified). The reusable context API is identical in semantics:
+
+```c
+anws_utf8_ctx anws_utf8_ctx_new(void);
+void anws_utf8_ctx_free(anws_utf8_ctx ctx);
+int64_t anws_utf8_ctx_validate(anws_utf8_ctx ctx, const uint8_t *data,
+                               size_t len);
+int64_t anws_utf8_ctx_validate_ex(anws_utf8_ctx ctx, const uint8_t *data,
+                                  size_t len, size_t *bad_offset);
+```
 
 ## Close payloads
 
@@ -363,7 +479,10 @@ A libuvcpp `uvcpp_ws_parser` replacement maps as follows:
   `anws_parser_take_result(parser)`, read accessors, and `anws_result_free()`.
   `ANWS_NEED_MORE` ends the feed; `ANWS_ERROR` maps to the caller's error
   callback using `anws_parser_error()` / `anws_error_name()`. Call reset (or
-  free/new) to recover.
+  free/new) to recover. Lower-overhead alternative: `anws_ctx_feed(ctx, data,
+  len, NULL)` once per receive buffer, then loop `anws_ctx_step(ctx, &info,
+  &used)` reading `info.payload`/`info.payload_len` until `ANWS_NEED_MORE`
+  (the payload pointer is valid until the next feed/step on the context).
 - **Build:** `anws_frame_wire_size` + `anws_build_frame`, passing
   `mask_key == NULL` for server frames and a 4-byte key for client frames.
 - **Masking:** `anws_mask_inplace(data, len, key, offset)` works directly on
@@ -385,9 +504,10 @@ parser replacement needs.
 
 ## Threading and runtime isolation
 
-Like the anhttp1/anjson C ABIs, each handle is an independent single-threaded
-object, but the underlying AnLang runtime uses process-global allocation state
-without a lock. Concurrent calls from multiple threads must be synchronized
+Like the anhttp1/anjson C ABIs, each handle (`anws_parser`, `anws_pctx`,
+`anws_utf8_ctx`, `anws_result`, zlib/PMD contexts) is an independent
+single-threaded object, but the underlying AnLang runtime uses process-global
+allocation state without a lock. Concurrent calls from multiple threads must be synchronized
 externally with a mutex, or each thread must run an isolated runtime (for
 example load the shared library into a fresh namespace with
 `dlmopen(LM_ID_NEWLM, "libanwebsocket.so", RTLD_NOW | RTLD_LOCAL)`, or use
@@ -404,20 +524,34 @@ the target process.
   MSB/max-frame errors, byte-wise and every-single-cut split feeding,
   multiple-frame consumed loops, buffer-too-small/size-query semantics, close
   payloads, frame-builder byte equality with `wslib.frame` and the CLI
-  encoding path, mask vectors, UTF-8 vectors, raw deflate/inflate and PMD
-  roundtrips with context takeover/no-context, external Python zlib decode,
-  corrupt-input/max-out errors and 181 ported Autobahn/vector cases.
-- `tests/capi_c_smoke.c`: C11 header/ABI compile and smoke test (65 checks).
-- Both suites pass: `capi_smoke: 559 passed, 0 failed`;
-  `capi_c_smoke: 65 checks PASS`.
+  encoding path, an unaligned output/payload/key-pointer build matrix, mask
+  vectors, UTF-8 vectors, raw deflate/inflate and PMD roundtrips with context
+  takeover/no-context, external Python zlib decode, corrupt-input/max-out
+  errors and 181 ported Autobahn/vector cases.
+- Reusable context coverage: `anws_ctx_*` invalid handles/config, byte-wise
+  partial feeds, multi-frame drain/consumed accounting, every-cut split
+  invariance, 16/64-bit lengths, empty payload NULL pointer, roles/flags,
+  sticky errors, header-time `max_frame_size` error without payload, reset,
+  payload copy/mask-key/info snapshots; `anws_utf8_ctx_*` over all UTF-8
+  vectors, bad-offset reporting, scratch reuse across sizes and SIMD-boundary
+  cases.
+- `tests/capi_c_smoke.c`: C11 header/ABI compile and smoke test for the
+  one-shot and reusable context APIs (101 checks).
+- Both suites pass: `capi_smoke: 736 passed, 0 failed`;
+  `capi_c_smoke: 101 checks PASS`.
 
 ## Microbenchmark (not an HttpArena result)
 
 `make bench-capi` builds `tests/bench/bench_capi.cpp` and runs
 `tests/bench/bench_capi.py`. It compares:
 
-- `anws` C ABI calls, including the documented input copies and handle
-  allocation/free;
+- `anws` one-shot C ABI calls (`anws_parser_execute` + result handle,
+  `anws_utf8_validate`, `anws_build_frame`, `anws_mask_inplace`,
+  `anws_pmd_*`), including documented copies/result allocation where used;
+- `anws_ctx` reusable parser/UTF-8 context lanes (`anws_ctx_feed` +
+  `anws_ctx_step` with `anws_frame_info`; `anws_utf8_ctx_validate`), one input
+  copy per feed into context scratch and no per-frame allocation; build uses
+  the allocation-free `anws_build_frame` fast path;
 - `uvcpp`: libuvcpp's `src/web/uvcpp_ws_parser.cpp` compiled into the harness
   (read-only reference) for mask/parse/build;
 - `uws`: uWebSockets `protocol::isValidUtf8` from the read-only reference
@@ -425,13 +559,22 @@ the target process.
 - `zlib`: direct zlib raw deflate/inflate with persistent contexts at the same
   level 3 / memLevel 4 settings as the bridge for 4 KiB message roundtrips.
 
-The workloads reuse the repository message shapes (`mask_unmask_1k/64k`,
+Workloads reuse the repository message shapes (`mask_unmask_1k/64k`,
 64-frame `frame_parse_small`, masked 256-byte `frame_build_256`,
-`text_utf8_1k/64k`, 4 KiB `permessage_deflate_4k`). Nine alternating rounds
-pinned to core 0, median ns/op; host load and frequency vary, so ratios and
-Callgrind Ir/op are the stable comparisons. Ir is collected with
-`--collect-atstart=no --toggle-collect=<measured helper>` (parse: one 64-frame
-block divided by 64).
+`text_utf8_1k/64k`, 4 KiB `permessage_deflate_4k`). The reported run used
+`PASSES=3 ROUNDS=9` (27 samples per lane, alternating order), `taskset -c 0`,
+median/min ns per operation; host load average was `4.16 5.04 5.24` at start
+and `4.41 5.03 5.23` at end. Ir is collected with Callgrind
+`--collect-atstart=no --toggle-collect=<measured helper>` and `LD_BIND_NOW=1`
+(parse: one 64-frame block divided by 64; deflate: 10 calls divided by 10 to
+exclude one-time lazy zlib child-context setup). `make bench-capi` reports the
+same columns plus median/min and per-workload target verdicts.
+
+### Historical baseline (before reusable context/fast paths)
+
+The previous `make bench-capi` table (one-shot lanes, 9 alternating rounds,
+median ns/op, Callgrind Ir/op without `LD_BIND_NOW` and with cold lazy
+PLT/context setup) is retained for comparison:
 
 | workload | unit | anws ns/op | ref ns/op | ref/anws | anws Ir/op | ref Ir/op | ref |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
@@ -443,24 +586,37 @@ block divided by 64).
 | text_utf8_64k | bytes | 3286.28 | 3344.17 | 1.02x | 77934 | 40992 | uws |
 | permessage_deflate_4k | messages | 8170.05 | 7647.62 | 0.94x | 96750 | 70353 | zlib |
 
+### Result (3 passes x 9 rounds, 27 samples/lane, core 0)
+
+| workload | unit | old C ABI median/min ns | new C ABI median/min ns | ref median/min ns | old ref/anws | new ref/new | old Ir | new Ir | ref Ir | ref |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| mask_unmask_1k | bytes | 50.44 / 43.12 | - | 363.99 / 327.80 | 7.22x | 7.22x | 411 | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 2167.55 / 1966.53 | - | 22036.05 / 20268.29 | 10.17x | 10.17x | 18555 | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 89.67 / 79.75 | 22.27 / 19.35 | 52.23 / 46.87 | 0.58x | 2.35x | 1384 | 334 | 713 | uvcpp |
+| frame_build_256 | frames | - | 15.36 / 13.94 | 86.99 / 78.11 | - | 5.66x | - | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 14.51 / 12.35 | 15.36 / 13.26 | 53.07 / 49.38 | 3.66x | 3.45x | 256 | 272 | 672 | uws |
+| text_utf8_64k | bytes | 956.98 / 804.44 | 986.33 / 883.05 | 2134.45 / 1925.23 | 2.23x | 2.16x | 7816 | 7832 | 40992 | uws |
+| permessage_deflate_4k | messages | 6127.66 / 5573.08 | - | 6108.73 / 5533.88 | 1.00x | 1.00x | 46010 | 46010 | 43923 | zlib |
+
 Ratios are `ref / anws` (values below 1x mean the C ABI lane is slower).
-Interpretation:
+Target verdicts for the reusable/fast lanes: `frame_parse_small` 2.35x
+(>=2.0x PASS, Ir 334 vs 713 = 2.13x), `frame_build_256` 5.66x (>=2.0x PASS,
+Ir 265 vs 993 = 3.75x), `text_utf8_1k` 3.45x (>=2.0x PASS, Ir 272 vs 672 =
+2.47x), `text_utf8_64k` 2.16x (>=1.0x PASS, Ir 7832 vs 40992 = 5.23x), mask
+7.22x/10.17x (PASS, unchanged). `permessage_deflate_4k` is 1.00x wall time
+and 46010 vs 43923 Ir (+4.75% vs direct zlib): zlib's DEFLATE+INFLATE core is
+95.5% of the Ir count, so even a zero-cost wrapper caps at ~1.05x relative to
+the same zlib settings; reaching 2x would require changing zlib or the
+workload. The C ABI avoids staging copies for deflate input via a stack
+`{data,len,cap}` view and direct output capacity reuse; inflate still copies
+the compressed message once to append the RFC 7692 `00 00 ff ff` tail.
 
-- Masking is 8–10x faster than libuvcpp's per-byte scalar loop because the C
-  ABI uses the word-XOR raw-pointer path; it is still slower than the
-  bytes-handle AVX2 path used by the AnLang API (an extra alias-free SIMD
-  primitive for raw pointers is a missing compiler feature).
-- Frame parse and build pay the C ABI input copy plus result handle
-  allocation/free; mask/parse/build Ir includes those copies. Parse is ~2x
-  slower and build ~15% slower in Ir per frame; the underlying AnLang
-  `parse_frame`/`encode_frame` remains the same fast path.
-- UTF-8 pays one input copy (no raw-pointer string view in the compiler);
-  `text_utf8_64k` ns is close to uWS despite ~2x Ir.
-- Deflate C ABI overhead is ~10–15% over direct zlib with the same settings;
-  its Ir includes the staging-buffer copies and PMD handle dispatch.
-
-These are C-to-library microbenchmarks, not HttpArena or full libuvcpp
-end-to-end results; no libuvcpp/HttpArena integration was modified or run.
+The build/UTF-8/payload paths use the documented `bytes` handle layout to
+construct zero-copy string views over caller memory; no C bridge functions
+were added or changed, and no compiler/stdlib/read-only reference sources were
+modified. These are C-to-library microbenchmarks, not HttpArena or full
+libuvcpp end-to-end results; no libuvcpp/HttpArena integration was modified or
+run.
 
 ## Limitations and not verified
 
@@ -468,13 +624,17 @@ end-to-end results; no libuvcpp/HttpArena integration was modified or run.
 - The C ABI is frame-level: no handshake, connection state machine, message
   reassembly, UTF-8 text-frame policy or auto ping/pong/close replies. Callers
   combine parser results with the UTF-8/close/build/mask helpers.
-- `anws_parser_execute` copies consumed bytes into the parser staging handle
-  and `anws_result` owns a payload copy; results never alias caller memory.
-  Per-call input copies are the main C ABI overhead versus the zero-copy
-  AnLang API.
-- `anws_utf8_validate` copies its input before validation; `anws_mask_inplace`
-  is zero-copy but uses raw-pointer 8-byte word XOR rather than the bytes-handle
-  AVX2 helper.
+- `anws_parser_execute` copies the remaining call bytes into the parser
+  staging handle and `anws_result` owns a payload copy; results never alias
+  caller memory. The reusable `anws_ctx_feed` copies the input once per feed
+  into the context pending buffer, and `anws_ctx_step` copies/unmasks the
+  payload into the context payload buffer; the payload pointer aliases
+  context-owned memory until the next feed/step/reset/free.
+- `anws_utf8_validate`/`_ex` and `anws_utf8_ctx_*` are zero-copy over the
+  caller buffer (no input copy and no allocation in steady state);
+  `anws_build_frame` is allocation-free and writes directly to `out`;
+  `anws_mask_inplace` is zero-copy but uses raw-pointer 8-byte word XOR rather
+  than the bytes-handle AVX2 helper.
 - Compression messages are limited to 512 MiB per call (zlib `uInt` boundary);
   inflate output is bounded by `max_out` (64 MiB default) and window bits 8 is
   clamped to 9. Compression output pointers are valid only until the next
@@ -483,5 +643,9 @@ end-to-end results; no libuvcpp/HttpArena integration was modified or run.
   mismatched pointer/length arguments are undefined behavior.
 - Multi-threaded runtime isolation (`dlmopen`/separate `.so` namespaces) is
   documented but not covered by tests; all C ABI tests run single-threaded.
+- Zero-copy views and the deflate input mirror rely on the documented AnLang
+  `bytes` handle header layout `{data, len, cap}` (24 bytes); `ffi-check` and
+  the C ABI test suites cover the pinned toolchain, but a layout change would
+  require updating `src/capi.anl`.
 - The libuvcpp/uWS/zlib reference microbenchmark is not a replacement for an
   end-to-end libuvcpp/HttpArena measurement; those were not run here.
