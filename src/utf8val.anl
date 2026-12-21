@@ -147,6 +147,19 @@
       (do))
     (return j))
 
+  ;; True when every byte in data[off .. off+len) is ASCII (< 0x80).  Uses
+  ;; the same SIMD ascii_run fast path as feed_bytes without building a state
+  ;; or result record.
+  (fn all_ascii
+    (params (data string) (off u64) (len u64))
+    (ret bool)
+    (effects)
+    (let n (str.len data))
+    (let end (add off len))
+    (if (gt end n) (do (set end n)) (do))
+    (if (gt off end) (do (return (const bool true))) (do))
+    (return (eq (call ascii_run data off end) end)))
+
   ;; Validate data[off .. off+len) starting from an existing state.
   ;; `bad_off` is the absolute byte offset in `data` of the first invalid byte
   ;; when `ok` is false, otherwise 0.

@@ -23,7 +23,7 @@
   (import "crypto.anl" (only client_key))
   (import "conn.anl"
     (only ws_conn_new ws_conn_free ws_conn_state ws_conn_apply_negotiated
-          ws_recv ws_has_event ws_next_event ws_next_event_ref ws_send_text ws_send_binary
+          ws_recv_raw ws_recv ws_has_event ws_next_event ws_next_event_ref ws_poll_event_capi ws_send_text ws_send_binary
           ws_send_text_out ws_send_binary_out
           ws_send_ping ws_send_pong ws_send_close ws_flush ws_conn_out_len
           ws_conn_outbuf ws_conn_out_reset ws_conn_out_desc
@@ -2127,8 +2127,7 @@
     (if (and (ptr.is_null data) (gt len (const u64 0)))
       (do (return (call rc_invalid))) (do))
     (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
-    (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
-    (let used (call ws_recv (call conn_ws conn) s (const u64 0) len))
+    (let used (call ws_recv_raw (call conn_ws conn) data len))
     (if (not (ptr.is_null out_consumed))
       (do (ptr.store out_consumed used)) (do))
     (return (const i64 0)))
@@ -2141,7 +2140,7 @@
 
   ;; Write a canonical RFC 6455 frame header (plus mask key when masked) into
   ;; caller memory; returns the header length in bytes.
-  (fn write_hdr_raw
+  (fn write_hdr_raw (inline)
     (params (out (rawptr-mut u8)) (op u32) (fin bool) (rsv1 bool)
             (masked bool) (mk u32) (n u64))
     (ret u64) (effects alloc) (safety unsafe)
@@ -2192,6 +2191,46 @@
         (ptr.store pk3 (cast wrap u8 k3)))
       (do))
     (return hlen))
+
+  ;; Copy a span from a bytes handle into caller raw memory using the
+  ;; vectorized AnLang string copy, applying an optional wire-order mask key
+  ;; in place afterwards (mask_inplace_raw is the aligned 8-byte word path).
+  (fn copy_span_to_raw (inline)
+    (params (src_h i64) (src_off u64) (dst_addr u64) (len u64) (mk u32))
+    (ret bool)
+    (effects alloc)
+    (safety unsafe)
+    (if (eq len (const u64 0)) (do (return (const bool true))) (do))
+    (let sbase (bytes.data_addr src_h))
+    (let saddr (add sbase src_off))
+    (let srcp (ptr.from_u64 u8 saddr))
+    (let srcs (unsafe (call raw_str_view srcp len)))
+    (let cpres (const bool true))
+    (if (le len (const u64 1024))
+      (do
+        (let db (make capi_bh (field data dst_addr) (field len len) (field cap len)))
+        (let dh (cast wrap i64 (ptr.to_u64 (addr db))))
+        (set cpres (bytes.copy_from_str_unchecked dh (const u64 0) srcs (const u64 0) len)))
+      (do
+        (let cpoff (const u64 0))
+        (while (lt cpoff len)
+          (do
+            (let remc (sub len cpoff))
+            (let ck (if (gt remc (const u64 1024)) (const u64 1024) remc))
+            (let db2 (make capi_bh
+              (field data (add dst_addr cpoff))
+              (field len ck)
+              (field cap ck)))
+            (let dh2 (cast wrap i64 (ptr.to_u64 (addr db2))))
+            (set cpres (bytes.copy_from_str_unchecked dh2 (const u64 0) srcs cpoff ck))
+            (set cpoff (add cpoff ck))))))
+    (if (ne mk (const u32 0))
+      (do
+        (let dp (ptr.from_u64 u8 dst_addr))
+        (let okm (unsafe (call mask_inplace_raw dp len mk (const u32 0))))
+        (drop okm))
+      (do))
+    (return cpres))
 
   (fn ensure_event_scratch
     (params (conn i64) (idx u64))
@@ -2244,48 +2283,8 @@
     (ret i64) (effects alloc) (safety unsafe) (export c)
     (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
     (if (ptr.is_null out) (do (return (call rc_invalid))) (do))
-    (let wh (call conn_ws conn))
-    (let e (call ws_next_event_ref wh))
-    (let kind (get e kind))
-    (if (eq kind (const u32 0)) (do (drop e) (return (const i64 0))) (do))
-    (let op (get e opcode))
-    (let code (get e code))
-    (let flags (get e flags))
-    (let ph (get e p_handle))
-    (let poff (get e p_off))
-    (let plen (get e p_len))
-    (let pown (get e p_own))
-    (let rh (get e r_handle))
-    (let roff (get e r_off))
-    (let rlen (get e r_len))
-    (let rown (get e r_own))
-    (drop e)
-    (if (and (not pown) (gt ph (const i64 0)))
-      (do (call ws_conn_note_span wh ph poff plen))
-      (do))
-    (let oph (if (and (gt plen (const u64 0))
-                      (or pown (lt ph (const i64 0))))
-                (call ensure_event_scratch conn (const u64 0))
-                (const i64 0)))
-    (let orh (if (and (gt rlen (const u64 0))
-                      (or rown (lt rh (const i64 0))))
-                (call ensure_event_scratch conn (const u64 1))
-                (const i64 0)))
-    (let paddr (if (gt plen (const u64 0))
-                 (call event_span_ptr oph ph poff plen pown)
-                 (const u64 0)))
-    (let raddr (if (gt rlen (const u64 0))
-                 (call event_span_ptr orh rh roff rlen rown)
-                 (const u64 0)))
-    (call opt_put_u32 out (const u64 0) kind)
-    (call opt_put_u32 out (const u64 4) op)
-    (call opt_put_u32 out (const u64 8) code)
-    (call opt_put_u32 out (const u64 12) flags)
-    (call opt_put_u64 out (const u64 16) paddr)
-    (call opt_put_u64 out (const u64 24) plen)
-    (call opt_put_u64 out (const u64 32) raddr)
-    (call opt_put_u64 out (const u64 40) rlen)
-    (return (const i64 1)))
+    (let r (unsafe (call ws_poll_event_capi (call conn_ws conn) out)))
+    (return r))
 
   (fn anws_conn_out_len
     (params (conn i64)) (ret u64) (effects alloc) (export c)
@@ -2336,21 +2335,10 @@
       (let hdr (call write_hdr_raw out dop dfin drsv1 dmasked dmk dsl))
       (if (gt dsl (const u64 0)) (do
         (let doa (unsafe (ptr.to_u64 out)))
-        (let dst (unsafe (ptr.from_u64 u8 (add doa hdr))))
-        ;; Source is a bytes-handle span whose handle length may already have
-        ;; been trimmed; copy via a stack view spanning the raw bytes.
-        (let sbase (bytes.data_addr dsh))
-        (let sb (make capi_bh
-          (field data (add sbase dso))
-          (field len dsl)
-          (field cap dsl)))
-        (let sh (cast wrap i64 (unsafe (ptr.to_u64 (addr sb)))))
-        (let dcp (bytes.copy_to_raw sh (const u64 0) dst dsl))
-        (if (not dcp) (do (return (call rc_invalid))) (do))
-        (if dmasked (do
-          (let mok (unsafe (call mask_inplace_raw dst dsl dmk (const u32 0))))
-          (if (not mok) (do (return (call rc_invalid))) (do)))
-          (do)))
+        (let daddr (add doa hdr))
+        (let km (if dmasked dmk (const u32 0)))
+        (let cok (unsafe (call copy_span_to_raw dsh dso daddr dsl km)))
+        (drop cok))
         (do))
       (if (ge cap (add n (const u64 1))) (do
         (let oa2 (unsafe (ptr.to_u64 out)))
@@ -2366,14 +2354,9 @@
     (let oso (get osp off))
     (drop osp)
     (if (le osh (const i64 0)) (do (return (call rc_invalid))) (do))
-    (let obase (bytes.data_addr osh))
-    (let osb (make capi_bh
-      (field data (add obase oso))
-      (field len n)
-      (field cap n)))
-    (let oshv (cast wrap i64 (unsafe (ptr.to_u64 (addr osb)))))
-    (let cp (bytes.copy_to_raw oshv (const u64 0) out n))
-    (if (not cp) (do (return (call rc_invalid))) (do))
+    (let daddr3 (unsafe (ptr.to_u64 out)))
+    (let okcp (unsafe (call copy_span_to_raw osh oso daddr3 n (const u32 0))))
+    (drop okcp)
     (if (ge cap (add n (const u64 1))) (do
       (let oa (unsafe (ptr.to_u64 out)))
       (let np (unsafe (ptr.from_u64 u8 (add oa n))))
