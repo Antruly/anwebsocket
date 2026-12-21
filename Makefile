@@ -10,14 +10,17 @@ CXX := clang++
 endif
 CPU ?= native
 UWS_DIR ?= /home/zwy/projects/wsrpc-refs/uwebsockets
+LIBUVCPP_DIR ?= /home/zwy/projects/libuvcpp
+LIBUVCPP_INC ?= $(LIBUVCPP_DIR)/build-1130/include
 AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 export ANLANG_INCLUDE_PATH ANLANG_CLANG
 
 BUILD := build
 BUILD_ANL := ./scripts/build_anl.sh
+BUILD_LIB := ./scripts/build_lib.sh
 
-.PHONY: all build build-baseline build-bench build-cg check fmt test logic-test vectors-test \
-        autobahn compression-test split-test fuzz-test bench clean
+.PHONY: all build build-baseline build-bench build-cg build-lib check fmt test logic-test vectors-test \
+        autobahn compression-test split-test fuzz-test bench lib capi-smoke capi-test bench-capi clean
 
 all: build
 
@@ -43,7 +46,7 @@ build-bench: prepare
 check: prepare
 	@for f in src/model.anl src/crypto.anl src/utf8val.anl src/mask.anl \
 	          src/frame.anl src/deflate.anl src/handshake.anl src/conn.anl \
-	          src/main.anl tests/logic_test.anl tests/bench/bench_anwebsocket.anl; do \
+	          src/main.anl src/capi.anl tests/logic_test.anl tests/bench/bench_anwebsocket.anl; do \
 	  $(ANLANGC) ffi-check ffi/x86_64-linux.anlabi ffi/anwebsocket.anlbind "$$f" || exit 1; \
 	done
 
@@ -74,6 +77,35 @@ test: build logic-test vectors-test autobahn compression-test split-test fuzz-te
 
 bench: build-bench
 	REPEATS=3 ROUNDS=15 ./tests/bench/run_bench.sh
+
+lib: $(BUILD)/libanwebsocket.so
+
+$(BUILD)/libanwebsocket.so: src/capi.anl include/anwebsocket.h $(wildcard src/*.anl) ffi/anwebsocket.anlbind ffi/x86_64-linux.anlabi ffi/anwebsocket_bridge.c | prepare
+	$(BUILD_LIB) $@ $(CPU)
+
+capi-smoke: lib build
+	python3 tests/capi_smoke.py
+
+capi-test: capi-smoke
+	@if command -v $(CC) >/dev/null 2>&1; then \
+		$(CC) -std=c11 -O2 -Wall -Wextra -Werror -Iinclude tests/capi_c_smoke.c \
+			-L$(BUILD) -lanwebsocket -Wl,-rpath,'$$ORIGIN' -lz -o $(BUILD)/capi_c_smoke && \
+		./$(BUILD)/capi_c_smoke; \
+	else \
+		echo "capi-test: C compiler '$(CC)' not found; skipped C smoke"; \
+	fi
+
+bench-capi: lib prepare
+	@if [ -f "$(LIBUVCPP_DIR)/src/web/uvcpp_ws_parser.cpp" ] && [ -f "$(UWS_DIR)/src/WebSocketProtocol.h" ]; then \
+		$(CXX) -O3 -g -march=native -std=c++17 -Iinclude -I$(LIBUVCPP_DIR)/src \
+			-I$(LIBUVCPP_INC) -I$(UWS_DIR)/src -Itests/bench \
+			tests/bench/bench_capi.cpp $(LIBUVCPP_DIR)/src/web/uvcpp_ws_parser.cpp \
+			$(LIBUVCPP_DIR)/src/uvcpp/uvcpp_buf.cpp \
+			-L$(BUILD) -lanwebsocket -Wl,-rpath,'$$ORIGIN' -lz -o $(BUILD)/bench_capi && \
+		python3 tests/bench/bench_capi.py; \
+	else \
+		echo "bench-capi: skipped (libuvcpp or uWebSockets reference sources not found)"; \
+	fi
 
 clean:
 	rm -rf $(BUILD)
