@@ -2,10 +2,11 @@
  * (frame parse/build/mask), uWebSockets UTF-8 validation, and direct zlib.
  *
  * This is a C ABI microbenchmark, not an HttpArena end-to-end result.  The
- * anwebsocket lane calls the public C ABI in include/anwebsocket.h; every call
- * therefore includes the C ABI input copies and handle allocation described in
- * docs/C_API.md.  The libuvcpp lane compiles its read-only uvcpp_ws_parser.cpp
- * directly into this harness.
+ * anws lane calls the one-shot public C ABI in include/anwebsocket.h (input
+ * copies and result-handle allocation); the anws_ctx lane calls the reusable
+ * parser/UTF-8 context APIs (one input copy per feed into context scratch and
+ * no per-frame allocation).  The libuvcpp lane compiles its read-only
+ * uvcpp_ws_parser.cpp directly into this harness.
  */
 #include "anwebsocket.h"
 
@@ -118,6 +119,33 @@ extern "C" __attribute__((noinline)) uint64_t run_anws_parse(
     return sink;
 }
 
+extern "C" __attribute__((noinline)) uint64_t run_anws_ctx_parse(
+    anws_pctx ctx, uint8_t **slots, unsigned nslots, size_t len,
+    uint64_t blocks) {
+    uint64_t sink = 0;
+    for (uint64_t b = 0; b < blocks; ++b) {
+        const uint8_t *data = slots[b & (nslots - 1)];
+        if (anws_ctx_reset(ctx) != ANWS_RC_OK) return ~sink;
+        size_t consumed = 0;
+        if (anws_ctx_feed(ctx, data, len, &consumed) != ANWS_RC_OK ||
+            consumed != len)
+            return ~sink;
+        for (;;) {
+            anws_frame_info info;
+            size_t used = 0;
+            int64_t st = anws_ctx_step(ctx, &info, &used);
+            if (st == ANWS_NEED_MORE) {
+                if (used != 0) return ~sink;
+                break;
+            }
+            if (st != ANWS_FRAME_READY || used == 0) return ~sink;
+            sink ^= info.payload_len;
+            sink += info.opcode;
+        }
+    }
+    return sink;
+}
+
 extern "C" __attribute__((noinline)) uint64_t run_uvcpp_parse(
     uvcpp::uvcpp_ws_parser *parser, uint8_t **slots, unsigned nslots,
     size_t len, uint64_t blocks) {
@@ -178,6 +206,17 @@ extern "C" __attribute__((noinline)) uint64_t run_anws_utf8(
     for (uint64_t i = 0; i < iters; ++i) {
         uint8_t *p = slots[i & (nslots - 1)];
         sink += (uint64_t)anws_utf8_validate(p, n);
+    }
+    return sink;
+}
+
+extern "C" __attribute__((noinline)) uint64_t run_anws_utf8_ctx(
+    anws_utf8_ctx ctx, uint8_t **slots, unsigned nslots, size_t n,
+    uint64_t iters) {
+    uint64_t sink = 0;
+    for (uint64_t i = 0; i < iters; ++i) {
+        uint8_t *p = slots[i & (nslots - 1)];
+        sink += (uint64_t)anws_utf8_ctx_validate(ctx, p, n);
     }
     return sink;
 }
@@ -297,8 +336,9 @@ int main(int argc, char **argv) {
     /* 2: parse mixed small frames */
     if (only < 0 || only == 2) {
         bool anws = !strcmp(mode, "anws");
+        bool anws_ctx_mode = !strcmp(mode, "anws_ctx");
         bool uvcpp = !strcmp(mode, "uvcpp");
-        if (anws || uvcpp) {
+        if (anws || anws_ctx_mode || uvcpp) {
             std::vector<uint8_t> frames, f;
             const uint8_t hello[] = {'h', 'e', 'l', 'l', 'o'};
             const uint8_t ping[] = {'p'};
@@ -333,6 +373,19 @@ int main(int argc, char **argv) {
                                        frames.size(), blocks);
                 uint64_t t1 = now_ns();
                 anws_parser_free(p);
+                g_sink = sink;
+                print_entry(2, mode, blocks * 64, t1 - t0);
+            } else if (anws_ctx_mode) {
+                anws_pctx p = anws_ctx_new_ex(0, ANWS_ROLE_SERVER, 0);
+                if (p <= 0) return 2;
+                uint64_t sink = 0;
+                sink ^= run_anws_ctx_parse(p, rslots.data(), copies,
+                                           frames.size(), warm_blocks);
+                uint64_t t0 = now_ns();
+                sink ^= run_anws_ctx_parse(p, rslots.data(), copies,
+                                           frames.size(), blocks);
+                uint64_t t1 = now_ns();
+                anws_ctx_free(p);
                 g_sink = sink;
                 print_entry(2, mode, blocks * 64, t1 - t0);
             } else {
@@ -399,8 +452,9 @@ int main(int argc, char **argv) {
         if (only >= 0 && only != idx) continue;
         size_t n = which == 0 ? 1024 : 65536;
         bool anws = !strcmp(mode, "anws");
+        bool anws_ctx_mode = !strcmp(mode, "anws_ctx");
         bool uws = !strcmp(mode, "uws");
-        if (!anws && !uws) continue;
+        if (!anws && !anws_ctx_mode && !uws) continue;
         unsigned slots_n = which == 0 ? 32 : 4;
         std::vector<std::vector<uint8_t>> ring(
             slots_n, std::vector<uint8_t>(n));
@@ -421,6 +475,17 @@ int main(int argc, char **argv) {
             sink ^= run_anws_utf8(slots.data(), slots_n, n, iters);
             uint64_t t1 = now_ns();
             g_sink = sink;
+            print_entry(idx, mode, iters, t1 - t0);
+        } else if (anws_ctx_mode) {
+            anws_utf8_ctx uc = anws_utf8_ctx_new();
+            if (uc <= 0) return 2;
+            uint64_t sink2 = 0;
+            sink2 ^= run_anws_utf8_ctx(uc, slots.data(), slots_n, n, warm);
+            uint64_t t0 = now_ns();
+            sink2 ^= run_anws_utf8_ctx(uc, slots.data(), slots_n, n, iters);
+            uint64_t t1 = now_ns();
+            anws_utf8_ctx_free(uc);
+            g_sink = sink2;
             print_entry(idx, mode, iters, t1 - t0);
         } else {
             sink ^= run_uws_utf8(slots.data(), slots_n, n, warm);
