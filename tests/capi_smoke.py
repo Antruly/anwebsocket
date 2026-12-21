@@ -38,6 +38,22 @@ u8p = ctypes.c_void_p
 szp = ctypes.POINTER(ctypes.c_size_t)
 
 
+class FrameInfo(ctypes.Structure):
+    _fields_ = [
+        ("fin", ctypes.c_uint64),
+        ("rsv1", ctypes.c_uint64),
+        ("rsv2", ctypes.c_uint64),
+        ("rsv3", ctypes.c_uint64),
+        ("opcode", ctypes.c_uint64),
+        ("masked", ctypes.c_uint64),
+        ("header_len", ctypes.c_uint64),
+        ("payload_len", ctypes.c_uint64),
+        ("frame_len", ctypes.c_uint64),
+        ("mask_key", ctypes.c_uint64),
+        ("payload", ctypes.c_void_p),
+    ]
+
+
 class Capi:
     def __init__(self, path):
         self.lib = ctypes.CDLL(path)
@@ -136,6 +152,43 @@ class Capi:
         L.anws_pmd_extension_header.restype = ctypes.c_int64
         L.anws_pmd_extension_header.argtypes = [ctypes.c_int64, u8p,
                                                 ctypes.c_size_t, szp]
+        L.anws_ctx_new.restype = ctypes.c_int64
+        L.anws_ctx_new.argtypes = [ctypes.c_uint64]
+        L.anws_ctx_new_ex.restype = ctypes.c_int64
+        L.anws_ctx_new_ex.argtypes = [ctypes.c_uint64, ctypes.c_uint32,
+                                      ctypes.c_uint32]
+        L.anws_ctx_free.restype = None
+        L.anws_ctx_free.argtypes = [ctypes.c_int64]
+        L.anws_ctx_reset.restype = ctypes.c_int64
+        L.anws_ctx_reset.argtypes = [ctypes.c_int64]
+        L.anws_ctx_max_frame_size.restype = ctypes.c_uint64
+        L.anws_ctx_max_frame_size.argtypes = [ctypes.c_int64]
+        L.anws_ctx_error.restype = ctypes.c_int64
+        L.anws_ctx_error.argtypes = [ctypes.c_int64]
+        L.anws_ctx_feed.restype = ctypes.c_int64
+        L.anws_ctx_feed.argtypes = [ctypes.c_int64, u8p, ctypes.c_size_t, szp]
+        L.anws_ctx_step.restype = ctypes.c_int64
+        L.anws_ctx_step.argtypes = [ctypes.c_int64, ctypes.POINTER(FrameInfo),
+                                    szp]
+        L.anws_ctx_info.restype = ctypes.c_int64
+        L.anws_ctx_info.argtypes = [ctypes.c_int64, ctypes.POINTER(FrameInfo)]
+        L.anws_ctx_payload_ptr.restype = u8p
+        L.anws_ctx_payload_ptr.argtypes = [ctypes.c_int64]
+        L.anws_ctx_payload_copy.restype = ctypes.c_int64
+        L.anws_ctx_payload_copy.argtypes = [ctypes.c_int64, u8p,
+                                            ctypes.c_size_t, szp]
+        L.anws_ctx_mask_key.restype = ctypes.c_int64
+        L.anws_ctx_mask_key.argtypes = [ctypes.c_int64, u8p]
+        L.anws_utf8_ctx_new.restype = ctypes.c_int64
+        L.anws_utf8_ctx_new.argtypes = []
+        L.anws_utf8_ctx_free.restype = None
+        L.anws_utf8_ctx_free.argtypes = [ctypes.c_int64]
+        L.anws_utf8_ctx_validate.restype = ctypes.c_int64
+        L.anws_utf8_ctx_validate.argtypes = [ctypes.c_int64, u8p,
+                                             ctypes.c_size_t]
+        L.anws_utf8_ctx_validate_ex.restype = ctypes.c_int64
+        L.anws_utf8_ctx_validate_ex.argtypes = [ctypes.c_int64, u8p,
+                                                ctypes.c_size_t, szp]
 
     @staticmethod
     def buf(data):
@@ -184,6 +237,36 @@ class Capi:
             rec["payload"] = b""
         self.lib.anws_result_free(r)
         return rec
+
+    def ctx_feed(self, ctx, data):
+        ptr, n = self.buf(data)
+        out = ctypes.c_size_t(0xDEAD)
+        rc = self.lib.anws_ctx_feed(ctx, ptr, n, ctypes.byref(out))
+        return rc, out.value
+
+    def ctx_step(self, ctx):
+        info = FrameInfo()
+        out = ctypes.c_size_t(0xDEAD)
+        st = self.lib.anws_ctx_step(ctx, ctypes.byref(info), ctypes.byref(out))
+        rec = None
+        if st == 1:
+            payload = b""
+            if info.payload_len:
+                assert info.payload, "ctx payload ptr NULL for non-empty"
+                payload = ctypes.string_at(info.payload, info.payload_len)
+            else:
+                assert not info.payload, "ctx payload ptr non-NULL for empty"
+            ip = self.lib.anws_ctx_info(ctx, ctypes.byref(info))
+            assert ip == 0 and info.opcode == info.opcode
+            rec = {
+                "fin": info.fin, "rsv1": info.rsv1, "rsv2": info.rsv2,
+                "rsv3": info.rsv3, "opcode": info.opcode,
+                "masked": info.masked, "header_len": info.header_len,
+                "payload_len": info.payload_len, "frame_len": info.frame_len,
+                "mask_key": info.mask_key & 0xffffffff,
+                "payload": payload,
+            }
+        return st, out.value, rec
 
     def parse_frames_from_chunks(self, chunks, max_frame=0, role=0, flags=0):
         p = self.lib.anws_parser_new_ex(max_frame, role, flags)
@@ -734,6 +817,66 @@ def test_build_and_mask(c):
     check(c.lib.anws_build_frame(ctypes.cast(out, u8p), 8, 1, True, 8,
                                  None, 0, None) == -1, "build bad rsv")
 
+    # Unaligned output/payload/key pointers and boundary lengths.
+    key_buf = ctypes.create_string_buffer(b"\x00" + KEY, 5)
+    key_ptr = ctypes.cast(ctypes.addressof(key_buf) + 1, u8p)
+    total_len = 70000
+    big_payload = bytes((i * 31 + 9) & 0xFF for i in range(total_len))
+    align_cases = [(0, 0), (1, 0), (0, 1), (1, 1), (2, 3), (3, 2),
+                   (5, 6), (6, 5), (7, 7), (4, 1), (1, 4), (7, 0)]
+    ok_align = True
+    fail_msg = ""
+    for n in [0, 1, 2, 5, 7, 8, 9, 15, 16, 17, 125, 126, 127, 255, 256, 257,
+              300, 1000]:
+        payload = big_payload[:n]
+        for oo, po in align_cases:
+            for masked in (False, True):
+                for rsv in (0, 7):
+                    mk = KEY if masked else None
+                    expected = frame(2, payload, fin=True,
+                                     rsv1=bool(rsv & 1), rsv2=bool(rsv & 2),
+                                     rsv3=bool(rsv & 4), mask=mk)
+                    cap = len(expected)
+                    outbuf = (ctypes.c_uint8 * (cap + 16))(*([0xAA] * (cap + 16)))
+                    pbuf = (ctypes.c_uint8 * (n + 8))(*([0xBB] * (n + 8)))
+                    if n:
+                        ctypes.memmove(ctypes.addressof(pbuf) + po, payload, n)
+                    out_addr = ctypes.addressof(outbuf) + oo
+                    p_addr = ctypes.addressof(pbuf) + po if n else 0
+                    rc = c.lib.anws_build_frame(
+                        ctypes.cast(out_addr, u8p) if out_addr else None,
+                        cap, 2, True, rsv,
+                        ctypes.cast(p_addr, u8p) if p_addr else None,
+                        n, key_ptr if masked else None)
+                    raw = bytes(outbuf)
+                    if (rc != cap or raw[oo:oo + cap] != expected or
+                            raw[:oo] != b"\xAA" * oo or
+                            raw[oo + cap:] != b"\xAA" * (len(raw) - oo - cap)):
+                        ok_align = False
+                        fail_msg = "n=%d oo=%d po=%d masked=%s rsv=%d rc=%d" % (
+                            n, oo, po, masked, rsv, rc)
+                        break
+                if not ok_align:
+                    break
+            if not ok_align:
+                break
+        if not ok_align:
+            break
+    check(ok_align, "build unaligned pointers " + fail_msg)
+    # Large 64-bit length frame with unaligned pointers.
+    big = big_payload
+    for oo, po in [(0, 0), (3, 5), (7, 1)]:
+        expected = frame(2, big, fin=True, mask=KEY)
+        cap = len(expected)
+        outbuf = (ctypes.c_uint8 * (cap + 16))(*([0xAA] * (cap + 16)))
+        pbuf = (ctypes.c_uint8 * (len(big) + 8))(*([0xBB] * (len(big) + 8)))
+        ctypes.memmove(ctypes.addressof(pbuf) + po, big, len(big))
+        rc = c.lib.anws_build_frame(
+            ctypes.cast(ctypes.addressof(outbuf) + oo, u8p), cap, 2, True, 0,
+            ctypes.cast(ctypes.addressof(pbuf) + po, u8p), len(big), key_ptr)
+        check(rc == cap and bytes(outbuf)[oo:oo + cap] == expected,
+              "build large unaligned oo=%d po=%d" % (oo, po))
+
     if not os.path.exists(CLI):
         NOTES.append("CLI comparison skipped (build/anwebsocket missing)")
         return
@@ -988,6 +1131,261 @@ def test_compression(c):
         c.lib.anws_pmd_free(pmd)
 
 
+def test_reusable_context(c):
+    # Invalid handles and argument sentinels.
+    check(c.lib.anws_ctx_new_ex(0, 2, 0) == 0 and
+          c.lib.anws_ctx_new_ex(0, 0, 4) == 0, "ctx new_ex bad config")
+    check(c.lib.anws_ctx_reset(0) == -1 and
+          c.lib.anws_ctx_error(0) == -1 and
+          c.lib.anws_ctx_max_frame_size(0) == 0, "ctx invalid getters")
+    check(c.lib.anws_ctx_feed(0, None, 0, None) == -1 and
+          c.lib.anws_ctx_step(0, None, None) == -1 and
+          c.lib.anws_ctx_info(0, None) == -1, "ctx invalid feed/step")
+    check(not c.lib.anws_ctx_payload_ptr(0) and
+          c.lib.anws_ctx_payload_copy(0, None, 0, None) == -1 and
+          c.lib.anws_ctx_mask_key(0, None) == -1, "ctx invalid helpers")
+    c.lib.anws_ctx_free(0)
+    c.lib.anws_ctx_free(-9)
+
+    ctx = c.lib.anws_ctx_new(1024)
+    check(ctx > 0 and c.lib.anws_ctx_max_frame_size(ctx) == 1024,
+          "ctx new max frame")
+    raw = bytes.fromhex("818537fa213d7f9f4d5158")
+    rc, used = c.ctx_feed(ctx, raw)
+    check(rc == 0 and used == len(raw), "ctx feed Hello")
+    st, used, r = c.ctx_step(ctx)
+    check(st == 1 and used == len(raw) and r is not None,
+          "ctx step Hello")
+    check(r["fin"] == 1 and r["rsv1"] == 0 and r["rsv2"] == 0 and
+          r["rsv3"] == 0 and r["opcode"] == 1 and r["masked"] == 1 and
+          r["header_len"] == 6 and r["payload_len"] == 5 and
+          r["frame_len"] == 11 and r["payload"] == b"Hello" and
+          r["mask_key"] == int.from_bytes(KEY, "big"), "ctx Hello fields")
+    check(c.lib.anws_ctx_error(ctx) == 0, "ctx healthy error")
+    mk = ctypes.create_string_buffer(8)
+    check(c.lib.anws_ctx_mask_key(ctx, ctypes.cast(mk, u8p)) == 0 and
+          mk.raw[:4] == KEY, "ctx mask key copy")
+    nout = ctypes.c_size_t(0xDEAD)
+    check(c.lib.anws_ctx_payload_copy(ctx, None, 0, ctypes.byref(nout)) == -3
+          and nout.value == 5, "ctx payload copy size query")
+    pb = ctypes.create_string_buffer(8)
+    check(c.lib.anws_ctx_payload_copy(ctx, ctypes.cast(pb, u8p), 8,
+                                      ctypes.byref(nout)) == 0 and
+          nout.value == 5 and pb.raw[:6] == b"Hello\x00",
+          "ctx payload copy bytes")
+    check(c.lib.anws_ctx_payload_ptr(ctx) and
+          ctypes.string_at(c.lib.anws_ctx_payload_ptr(ctx), 5) == b"Hello",
+          "ctx payload ptr")
+    st, used, _ = c.ctx_step(ctx)
+    check(st == 0 and used == 0, "ctx need more after drain")
+    check(c.lib.anws_ctx_mask_key(ctx, None) == -1 and
+          c.lib.anws_ctx_info(ctx, None) == -1, "ctx info null checks")
+    check(c.lib.anws_ctx_feed(ctx, None, 1, None) == -1,
+          "ctx feed null data len>0")
+    check(c.lib.anws_ctx_feed(ctx, None, 0, None) == 0,
+          "ctx feed empty null")
+    check(c.lib.anws_ctx_feed(ctx, None, (1 << 48) + 1, None) == -1,
+          "ctx feed oversized")
+
+    # Byte-wise partial feed: step reports NEED_MORE until complete, then one
+    # frame consuming the whole buffered frame from the context buffer.
+    c.lib.anws_ctx_reset(ctx)
+    for i, b in enumerate(raw):
+        rc, used = c.ctx_feed(ctx, bytes([b]))
+        check(rc == 0 and used == 1, "ctx byte feed %d" % i)
+        st, used, r = c.ctx_step(ctx)
+        if i + 1 < len(raw):
+            check(st == 0 and used == 0, "ctx byte need more %d" % i)
+        else:
+            check(st == 1 and used == len(raw) and r is not None and
+                  r["payload"] == b"Hello", "ctx byte complete")
+
+    # Empty payload (NULL ptr), unmasked client role, and instruction flags.
+    c.lib.anws_ctx_reset(ctx)
+    empty_ping = frame_ping(b"", mask=KEY)
+    rc, _ = c.ctx_feed(ctx, empty_ping)
+    st, used, r = c.ctx_step(ctx)
+    check(rc == 0 and st == 1 and r["opcode"] == 9 and
+          r["payload_len"] == 0 and r["payload"] == b"" and
+          not c.lib.anws_ctx_payload_ptr(ctx), "ctx empty payload null ptr")
+    nout = ctypes.c_size_t(0xDEAD)
+    check(c.lib.anws_ctx_payload_copy(ctx, None, 0, ctypes.byref(nout)) == 0
+          and nout.value == 0, "ctx empty payload copy query")
+    c.lib.anws_ctx_free(ctx)
+
+    cl = c.lib.anws_ctx_new_ex(1024, 1, 0)
+    rc, _ = c.ctx_feed(cl, b"\x81\x05hello")
+    st, used, r = c.ctx_step(cl)
+    check(st == 1 and used == 7 and r["masked"] == 0 and
+          r["payload"] == b"hello" and r["mask_key"] == 0 and
+          r["header_len"] == 2, "ctx client role unmasked")
+    rc, _ = c.ctx_feed(cl, frame_text("hi"))
+    st, used, _ = c.ctx_step(cl)
+    check(st == 2 and used == len(frame_text("hi")) and
+          c.lib.anws_ctx_error(cl) == 8, "ctx client rejects masked")
+    st, used, _ = c.ctx_step(cl)
+    check(st == 2 and used == 0, "ctx error sticky")
+    rc, used = c.ctx_feed(cl, b"x")
+    check(rc == 0 and used == 0, "ctx feed ignored in error state")
+    check(c.lib.anws_ctx_reset(cl) == 0 and
+          c.lib.anws_ctx_error(cl) == 0, "ctx reset error")
+    c.lib.anws_ctx_free(cl)
+
+    fl = c.lib.anws_ctx_new_ex(0, 0, 1)
+    rc, _ = c.ctx_feed(fl, frame(2, b"x", mask=KEY, rsv1=True))
+    st, _, r = c.ctx_step(fl)
+    check(st == 1 and r["rsv1"] == 1 and r["payload"] == b"x",
+          "ctx allow rsv1 flag")
+    c.lib.anws_ctx_free(fl)
+
+    # Multi-frame feed, consumed accounting and leftovers across feeds.
+    stream = (frame_text("hel") + frame_ping(b"p", mask=KEY) +
+              frame_binary(b"\x00\xff") + frame_close(1001, b"bye"))
+    c.lib.anws_ctx_free(ctx)
+    ctx = c.lib.anws_ctx_new(0)
+    rc, used = c.ctx_feed(ctx, stream)
+    check(rc == 0 and used == len(stream), "ctx multi feed")
+    got, total = [], 0
+    while True:
+        st, used, r = c.ctx_step(ctx)
+        if st == 0:
+            check(used == 0, "ctx drain need_more consumed 0")
+            break
+        check(st == 1 and used == r["frame_len"], "ctx multi step consumed")
+        total += used
+        got.append(r)
+    check(len(got) == 4 and total == len(stream) and
+          [f["opcode"] for f in got] == [1, 9, 2, 8] and
+          got[0]["payload"] == b"hel" and got[1]["payload"] == b"p" and
+          got[2]["payload"] == b"\x00\xff" and
+          got[3]["payload"] == struct.pack("!H", 1001) + b"bye",
+          "ctx multi frames")
+    # Split invariance using feed/step across every split of a mixed stream.
+    ok = True
+    for k in range(1, len(stream)):
+        c.lib.anws_ctx_reset(ctx)
+        rc, _ = c.ctx_feed(ctx, stream[:k])
+        frames = []
+        while True:
+            st, _, r = c.ctx_step(ctx)
+            if st == 0:
+                break
+            if st != 1:
+                ok = False
+                break
+            frames.append(r)
+        if not ok:
+            break
+        rc, _ = c.ctx_feed(ctx, stream[k:])
+        while True:
+            st, _, r = c.ctx_step(ctx)
+            if st == 0:
+                break
+            if st != 1:
+                ok = False
+                break
+            frames.append(r)
+        if (not ok or len(frames) != 4 or
+                b"".join(f["payload"] for f in frames) !=
+                b"hel" + b"p" + b"\x00\xff" +
+                struct.pack("!H", 1001) + b"bye"):
+            ok = False
+            break
+    check(ok, "ctx split invariance all cuts")
+
+    # Lengths including 16-bit and 64-bit headers, consumed/frame lengths.
+    for n in [1, 125, 126, 300, 65535, 65536, 70000]:
+        payload = bytes((i * 13 + 7) & 0xff for i in range(n))
+        fr = frame_binary(payload, mask=KEY)
+        c.lib.anws_ctx_reset(ctx)
+        rc, used = c.ctx_feed(ctx, fr)
+        st, consumed, r = c.ctx_step(ctx)
+        check(rc == 0 and used == len(fr) and st == 1 and
+              consumed == len(fr) and r is not None and
+              r["payload_len"] == n and r["frame_len"] == len(fr) and
+              r["payload"] == payload, "ctx length %d" % n)
+
+    # max_frame_size checked when the complete header is available.
+    mctx = c.lib.anws_ctx_new(999)
+    hdr = bytes([0x82, 0x80 | 126]) + struct.pack("!H", 1000) + KEY
+    rc, used = c.ctx_feed(mctx, hdr)
+    st, consumed, _ = c.ctx_step(mctx)
+    check(rc == 0 and used == len(hdr) and st == 2 and
+          consumed == len(hdr) and c.lib.anws_ctx_error(mctx) == 3,
+          "ctx max_frame at header")
+    st, consumed, _ = c.ctx_step(mctx)
+    check(st == 2 and consumed == 0, "ctx max_frame sticky")
+    check(c.lib.anws_ctx_reset(mctx) == 0, "ctx max reset")
+    rc, _ = c.ctx_feed(mctx, frame_binary(b"x" * 1000, mask=KEY))
+    st, consumed, r = c.ctx_step(mctx)
+    check(st == 2 and c.lib.anws_ctx_error(mctx) == 3,
+          "ctx max_frame boundary rejected")
+    c.lib.anws_ctx_free(mctx)
+    mctx2 = c.lib.anws_ctx_new(1000)
+    rc, _ = c.ctx_feed(mctx2, frame_binary(b"x" * 1000, mask=KEY))
+    st, consumed, r = c.ctx_step(mctx2)
+    check(st == 1 and r["payload_len"] == 1000, "ctx max boundary accepted")
+    c.lib.anws_ctx_free(mctx2)
+    c.lib.anws_ctx_free(ctx)
+
+
+def test_utf8_context(c):
+    check(c.lib.anws_utf8_ctx_validate(0, None, 0) == -1 and
+          c.lib.anws_utf8_ctx_validate_ex(0, None, 0, None) == -1,
+          "utf8 ctx invalid handle")
+    c.lib.anws_utf8_ctx_free(0)
+    uc = c.lib.anws_utf8_ctx_new()
+    check(uc > 0, "utf8 ctx new")
+    for exp, data in UTF8_VECTORS:
+        ptr = ctypes.c_char_p(data) if data else None
+        rc = c.lib.anws_utf8_ctx_validate(uc, ptr, len(data))
+        check(rc == (1 if exp else 0),
+              "utf8 ctx vector %r expected %s" % (data, exp))
+    valid = [b"\xc2\x80", b"\xdf\xbf", b"\xe0\xa0\x80", b"\xed\x9f\xbf",
+             b"\xee\x80\x80", b"\xef\xbf\xbf", b"\xf0\x90\x80\x80",
+             b"\xf4\x8f\xbf\xbf", b""]
+    invalid = [b"\xc0\x80", b"\xc1\xbf", b"\xe0\x9f\xbf", b"\xed\xa0\x80",
+               b"\xed\xbf\xbf", b"\xf0\x8f\xbf\xbf", b"\xf4\x90\x80\x80",
+               b"\xf5\x80\x80\x80"]
+    for data in valid:
+        ptr = ctypes.c_char_p(data) if data else None
+        check(c.lib.anws_utf8_ctx_validate(uc, ptr, len(data)) == 1,
+              "utf8 ctx valid %r" % data)
+    for data in invalid:
+        check(c.lib.anws_utf8_ctx_validate(uc, ctypes.c_char_p(data),
+                                           len(data)) == 0,
+              "utf8 ctx invalid %r" % data)
+    check(c.lib.anws_utf8_ctx_validate(uc, None, 0) == 1 and
+          c.lib.anws_utf8_ctx_validate(uc, None, 1) == -1, "utf8 ctx null")
+    # scratch growth/reuse across small -> large -> small calls
+    big = b"a" * 65536 + "h\xc3\xa9llo".encode() + b"b" * 4096
+    check(c.lib.anws_utf8_ctx_validate(uc, ctypes.c_char_p(big), len(big)) == 1,
+          "utf8 ctx large mixed")
+    check(c.lib.anws_utf8_ctx_validate(uc, b"hi", 2) == 1,
+          "utf8 ctx reuse after grow")
+    for data, exp_rc, off in [(b"abc\xffdef", 0, 3), (b"\xc2", 0, 0),
+                              (b"ok", 1, 0)]:
+        bad = ctypes.c_size_t(0xDEAD)
+        rc = c.lib.anws_utf8_ctx_validate_ex(uc, ctypes.c_char_p(data),
+                                             len(data), ctypes.byref(bad))
+        check(rc == exp_rc and bad.value == off,
+              "utf8 ctx bad offset %r" % data)
+    # non-ASCII near SIMD block boundaries
+    for pos in [0, 31, 32, 33, 63, 64, 127, 128, 129]:
+        data = b"a" * pos + b"\xc3\xa9" + b"z" * 5
+        check(c.lib.anws_utf8_ctx_validate(uc, ctypes.c_char_p(data),
+                                           len(data)) == 1,
+              "utf8 ctx boundary %d" % pos)
+        bad_data = b"a" * pos + b"\xff" + b"z" * 5
+        bad = ctypes.c_size_t(0xDEAD)
+        rc = c.lib.anws_utf8_ctx_validate_ex(
+            uc, ctypes.c_char_p(bad_data), len(bad_data), ctypes.byref(bad))
+        check(rc == 0 and bad.value == pos, "utf8 ctx bad boundary %d" % pos)
+    check(c.lib.anws_utf8_ctx_validate(uc, b"x", (1 << 48) + 1) == -1,
+          "utf8 ctx oversized")
+    c.lib.anws_utf8_ctx_free(uc)
+
+
 def test_autobahn_vectors(c):
     # Ported Autobahn 1.x/2.x/3.x/4.x/5.x/9.x/10.x wire shapes via C ABI.
     count = 0
@@ -1095,7 +1493,9 @@ def main():
     c = Capi(LIB)
     test_parser_basic(c)
     test_parser_lengths_errors(c)
+    test_reusable_context(c)
     test_utf8(c)
+    test_utf8_context(c)
     test_close(c)
     test_build_and_mask(c)
     test_compression(c)

@@ -34,6 +34,8 @@
   (fn magic_deflate (params) (ret u64) (effects) (return (const u64 4705794676157072710)))
   (fn magic_inflate (params) (ret u64) (effects) (return (const u64 4705794676157402694)))
   (fn magic_pmd (params) (ret u64) (effects) (return (const u64 4705794676157861188)))
+  (fn magic_pctx (params) (ret u64) (effects) (return (const u64 4705794675989107284)))
+  (fn magic_utf8_ctx (params) (ret u64) (effects) (return (const u64 4705794675989107285)))
 
   ;; Parser carrier layout (64 bytes):
   ;;   0 magic, 8 max_frame, 16 config(role low32, flags high32),
@@ -61,6 +63,7 @@
   ;; Caller-buffer copy helpers (two-phase size query, optional NUL)
   ;; ------------------------------------------------------------------
 
+  (fn rc_ok (params) (ret i64) (effects) (return (const i64 0)))
   (fn rc_invalid (params) (ret i64) (effects) (return (const i64 -1)))
   (fn rc_nomem (params) (ret i64) (effects) (return (const i64 -2)))
   (fn rc_small (params) (ret i64) (effects) (return (const i64 -3)))
@@ -513,6 +516,348 @@
     (return (const i64 1)))
 
   ;; ------------------------------------------------------------------
+  ;; Reusable parser context
+  ;;
+  ;; Carrier bytes handle layout (160 bytes, 8-byte fields):
+  ;;   0 magic, 8 max_frame, 16 config(role low32, flags high32),
+  ;;   24 pending_h, 32 payload_h, 40 read_off, 48 failed, 56 err,
+  ;;   64 fin, 72 rsv1, 80 rsv2, 88 rsv3, 96 opcode, 104 masked,
+  ;;   112 header_len, 120 payload_len, 128 frame_len, 136 mask_key,
+  ;;   144 has_result.
+  ;; The context owns a reusable pending input bytes handle (with a read
+  ;; offset so draining multiple frames does not recopy input) and a reusable
+  ;; unmasked payload bytes handle.  The carrier itself is a fixed bytes
+  ;; allocation and is accessed through aligned raw u64 loads/stores.
+  ;; ------------------------------------------------------------------
+
+  (fn pctx_ok (params (id i64)) (ret bool) (effects alloc)
+    (if (le id (const i64 0)) (do (return (const bool false))) (do))
+    (let a (bytes.data_addr id))
+    (if (eq a (const u64 0)) (do (return (const bool false))) (do))
+    (let p (unsafe (ptr.from_u64 u64 a)))
+    (return (eq (unsafe (ptr.load p)) (call magic_pctx))))
+
+  (fn pctx_get
+    (params (id i64) (off u64)) (ret u64) (effects alloc) (safety unsafe)
+    (let a (add (bytes.data_addr id) off))
+    (let p (ptr.from_u64 u64 a))
+    (return (ptr.load p)))
+
+  (fn pctx_set
+    (params (id i64) (off u64) (v u64)) (ret unit) (effects alloc) (safety unsafe)
+    (let a (add (bytes.data_addr id) off))
+    (let p (ptr.from_u64 u64 a))
+    (ptr.store p v)
+    (return (const unit)))
+
+  (fn pctx_clear_result
+    (params (id i64)) (ret unit) (effects alloc) (safety unsafe)
+    (let o (const u64 64))
+    (while (lt o (const u64 152))
+      (do
+        (call pctx_set id o (const u64 0))
+        (set o (add o (const u64 8)))))
+    (return (const unit)))
+
+  (fn pctx_fill_info
+    (params (ctx i64) (out (rawptr-mut u8)))
+    (ret unit) (effects alloc) (safety unsafe)
+    (let ba (ptr.to_u64 out))
+    (let so (const u64 0))
+    (while (lt so (const u64 80))
+      (do
+        (let sp (ptr.from_u64 u64 (add ba so)))
+        (ptr.store sp (call pctx_get ctx (add (const u64 64) so)))
+        (set so (add so (const u64 8)))))
+    (let plen (call pctx_get ctx (const u64 120)))
+    (let pa (const u64 0))
+    (if (gt plen (const u64 0))
+      (do
+        (let ph (cast wrap i64 (call pctx_get ctx (const u64 32))))
+        (set pa (bytes.data_addr ph)))
+      (do))
+    (let pp (ptr.from_u64 u64 (add ba (const u64 80))))
+    (ptr.store pp pa)
+    (return (const unit)))
+
+  (fn pctx_new_impl
+    (params (max_frame u64) (role u32) (flags u32))
+    (ret i64) (effects alloc) (safety unsafe)
+    (if (gt role (const u32 1)) (do (return (const i64 0))) (do))
+    (if (gt flags (const u32 3)) (do (return (const i64 0))) (do))
+    (let c (call carrier_new (const u64 160)))
+    (if (le c (const i64 0)) (do (return (const i64 0))) (do))
+    (let ph (bytes.new (const u64 512)))
+    (if (le ph (const i64 0)) (do (bytes.free c) (return (const i64 0))) (do))
+    (let pay (bytes.new (const u64 256)))
+    (if (le pay (const i64 0)) (do
+      (bytes.free ph)
+      (bytes.free c)
+      (return (const i64 0))) (do))
+    (call pctx_set c (const u64 0) (call magic_pctx))
+    (call pctx_set c (const u64 8) max_frame)
+    (let cfg (bor (cast wrap u64 role) (shl (cast wrap u64 flags) (const u64 32))))
+    (call pctx_set c (const u64 16) cfg)
+    (call pctx_set c (const u64 24) (cast wrap u64 ph))
+    (call pctx_set c (const u64 32) (cast wrap u64 pay))
+    (call pctx_set c (const u64 40) (const u64 0))
+    (call pctx_set c (const u64 48) (const u64 0))
+    (call pctx_set c (const u64 56) (const u64 0))
+    (call pctx_clear_result c)
+    (return c))
+
+  (fn anws_ctx_new
+    (doc "Create a reusable strict server frame parser context.")
+    (params (max_frame_size u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (return (call pctx_new_impl max_frame_size (const u32 0) (const u32 0))))
+
+  (fn anws_ctx_new_ex
+    (doc "Create a reusable frame parser context with role and parser flags.")
+    (params (max_frame_size u64) (role u32) (flags u32))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (return (call pctx_new_impl max_frame_size role flags)))
+
+  (fn anws_ctx_free
+    (doc "Release a reusable parser context and its buffers; ctx <= 0 is a no-op.")
+    (params (ctx i64)) (ret unit) (effects alloc) (safety unsafe) (export c)
+    (if (le ctx (const i64 0)) (do (return (const unit))) (do))
+    (if (not (call pctx_ok ctx)) (do (return (const unit))) (do))
+    (let ph (cast wrap i64 (call pctx_get ctx (const u64 24))))
+    (if (gt ph (const i64 0)) (do (bytes.free ph)) (do))
+    (let pay (cast wrap i64 (call pctx_get ctx (const u64 32))))
+    (if (gt pay (const i64 0)) (do (bytes.free pay)) (do))
+    (call pctx_set ctx (const u64 0) (const u64 0))
+    (bytes.free ctx)
+    (return (const unit)))
+
+  (fn anws_ctx_reset
+    (doc "Discard pending bytes/error/result while keeping buffers and config.")
+    (params (ctx i64)) (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call pctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (let ph (cast wrap i64 (call pctx_get ctx (const u64 24))))
+    (if (le ph (const i64 0)) (do (return (call rc_invalid))) (do))
+    (let tr (bytes.truncate ph (const u64 0)))
+    (drop tr)
+    (call pctx_set ctx (const u64 40) (const u64 0))
+    (call pctx_set ctx (const u64 48) (const u64 0))
+    (call pctx_set ctx (const u64 56) (const u64 0))
+    (call pctx_clear_result ctx)
+    (return (call rc_ok)))
+
+  (fn anws_ctx_max_frame_size
+    (params (ctx i64)) (ret u64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call pctx_ok ctx)) (do (return (const u64 0))) (do))
+    (return (call pctx_get ctx (const u64 8))))
+
+  (fn anws_ctx_error
+    (params (ctx i64)) (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (call pctx_ok ctx)) (do (return (const i64 -1))) (do))
+    (return (cast wrap i64 (call pctx_get ctx (const u64 56)))))
+
+  (fn anws_ctx_feed
+    (doc "Append input bytes to a reusable parser context (copies once, preserves partial trailing bytes).")
+    (params (ctx i64) (data (rawptr u8)) (len u64)
+            (out_consumed (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed (const u64 0))) (do))
+    (if (not (call pctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (ne (call pctx_get ctx (const u64 48)) (const u64 0))
+      (do (return (call rc_ok))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (let ph (cast wrap i64 (call pctx_get ctx (const u64 24))))
+    (if (le ph (const i64 0)) (do (return (call rc_invalid))) (do))
+    (if (eq len (const u64 0))
+      (do
+        (if (not (ptr.is_null out_consumed))
+          (do (ptr.store out_consumed (const u64 0))) (do))
+        (return (call rc_ok)))
+      (do))
+    (let total (bytes.len ph))
+    (let ro (call pctx_get ctx (const u64 40)))
+    (if (gt ro total) (do (set ro total)) (do))
+    (if (gt ro (const u64 0))
+      (do
+        (let rem (sub total ro))
+        (let mv (bytes.copy_within ph (const u64 0) ro rem))
+        (if (not mv) (do (return (call rc_nomem))) (do))
+        (let tr0 (bytes.truncate ph rem))
+        (if (not tr0) (do (return (call rc_nomem))) (do))
+        (set total rem)
+        (call pctx_set ctx (const u64 40) (const u64 0)))
+      (do))
+    (if (gt (add total len) (call max_input_len))
+      (do (return (call rc_invalid))) (do))
+    (let ap (bytes.append_raw ph data len))
+    (if (not ap) (do (return (call rc_nomem))) (do))
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed len)) (do))
+    (return (call rc_ok)))
+
+  (fn anws_ctx_step
+    (doc "Parse at most one frame from the context pending buffer and unmask its payload into context-owned memory.")
+    (params (ctx i64) (out (rawptr-mut u8)) (out_consumed (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed (const u64 0))) (do))
+    (if (not (call pctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (ne (call pctx_get ctx (const u64 48)) (const u64 0))
+      (do (return (const i64 2))) (do))
+    (let ph (cast wrap i64 (call pctx_get ctx (const u64 24))))
+    (if (le ph (const i64 0)) (do (return (call rc_invalid))) (do))
+    (let total (bytes.len ph))
+    (let ro (call pctx_get ctx (const u64 40)))
+    (if (ge ro total) (do (return (const i64 0))) (do))
+    (let avail (sub total ro))
+    (let view (bytes.slice_to_string_unchecked ph ro avail))
+    (let cfg (call pctx_get ctx (const u64 16)))
+    (let role (cast wrap u32 (band cfg (const u64 4294967295))))
+    (let flags (cast wrap u32 (shr cfg (const u64 32))))
+    (let maxf (call pctx_get ctx (const u64 8)))
+    (let allow_rsv1 (ne (band flags (const u32 1)) (const u32 0)))
+    (let allow_nm (ne (band flags (const u32 2)) (const u32 0)))
+    (let fr (call parse_frame view (const u64 0) avail role allow_rsv1 allow_nm maxf))
+    (let st (get fr status))
+    (let er (get fr err))
+    (if (eq st (const u32 0))
+      (do (drop fr) (return (const i64 0)))
+      (do))
+    (if (eq st (const u32 2))
+      (do
+        (drop fr)
+        (call pctx_set ctx (const u64 56) (cast wrap u64 er))
+        (call pctx_set ctx (const u64 48) (const u64 1))
+        (call pctx_clear_result ctx)
+        (let tr0 (bytes.truncate ph (const u64 0)))
+        (drop tr0)
+        (call pctx_set ctx (const u64 40) (const u64 0))
+        (if (not (ptr.is_null out_consumed))
+          (do (ptr.store out_consumed avail)) (do))
+        (return (const i64 2)))
+      (do))
+    (let rfin (get fr fin))
+    (let rrsv1 (get fr rsv1))
+    (let rrsv2 (get fr rsv2))
+    (let rrsv3 (get fr rsv3))
+    (let rop (get fr opcode))
+    (let rmasked (get fr masked))
+    (let rmk (get fr mask_key))
+    (let rhdr (get fr header_len))
+    (let rplen (get fr payload_len))
+    (let rpoff (get fr payload_off))
+    (let flen (get fr next_off))
+    (drop fr)
+    (let pay (cast wrap i64 (call pctx_get ctx (const u64 32))))
+    (if (le pay (const i64 0)) (do (return (call rc_invalid))) (do))
+    (if (gt rplen (const u64 0))
+      (do
+        (if (lt (bytes.len pay) rplen)
+          (do
+            (let rsv (bytes.reserve pay rplen))
+            (if (not rsv) (do (return (call rc_nomem))) (do))
+            (let sl (bytes.set_len pay rplen))
+            (if (not sl) (do (return (call rc_nomem))) (do)))
+          (do))
+        (let src (bytes.slice_to_string_unchecked ph (add ro rpoff) rplen))
+        (let cp (bytes.copy_from_str_unchecked pay (const u64 0) src (const u64 0) rplen))
+        (if (not cp) (do (return (call rc_nomem))) (do))
+        (if rmasked
+          (do
+            (let paddr (bytes.data_addr pay))
+            (let rawp (ptr.from_u64 u8 paddr))
+            (let mok (call mask_inplace_raw rawp rplen rmk (const u32 0)))
+            (if (not mok) (do (return (call rc_invalid))) (do)))
+          (do)))
+      (do))
+    (call pctx_set ctx (const u64 64) (if rfin (const u64 1) (const u64 0)))
+    (call pctx_set ctx (const u64 72) (if rrsv1 (const u64 1) (const u64 0)))
+    (call pctx_set ctx (const u64 80) (if rrsv2 (const u64 1) (const u64 0)))
+    (call pctx_set ctx (const u64 88) (if rrsv3 (const u64 1) (const u64 0)))
+    (call pctx_set ctx (const u64 96) (cast wrap u64 rop))
+    (call pctx_set ctx (const u64 104) (if rmasked (const u64 1) (const u64 0)))
+    (call pctx_set ctx (const u64 112) rhdr)
+    (call pctx_set ctx (const u64 120) rplen)
+    (call pctx_set ctx (const u64 128) flen)
+    (call pctx_set ctx (const u64 136) (cast wrap u64 rmk))
+    (call pctx_set ctx (const u64 144) (const u64 1))
+    (let nro (add ro flen))
+    (if (ge nro total) (do
+      (let tr1 (bytes.truncate ph (const u64 0)))
+      (drop tr1)
+      (call pctx_set ctx (const u64 40) (const u64 0)))
+      (do (call pctx_set ctx (const u64 40) nro)))
+    (if (not (ptr.is_null out))
+      (do (call pctx_fill_info ctx out)) (do))
+    (if (not (ptr.is_null out_consumed))
+      (do (ptr.store out_consumed flen)) (do))
+    (return (const i64 1)))
+
+  (fn anws_ctx_info
+    (doc "Fill a frame snapshot from the most recent completed frame.")
+    (params (ctx i64) (out (rawptr-mut u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (ptr.is_null out) (do (return (call rc_invalid))) (do))
+    (if (not (call pctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (eq (call pctx_get ctx (const u64 144)) (const u64 0))
+      (do (return (call rc_invalid))) (do))
+    (call pctx_fill_info ctx out)
+    (return (call rc_ok)))
+
+  (fn anws_ctx_payload_ptr
+    (doc "Pointer to the context-owned unmasked payload, or NULL when empty/invalid.")
+    (params (ctx i64)) (ret (rawptr u8)) (effects alloc) (safety unsafe) (export c)
+    (if (not (call pctx_ok ctx))
+      (do (return (ptr.null u8))) (do))
+    (if (eq (call pctx_get ctx (const u64 144)) (const u64 0))
+      (do (return (ptr.null u8))) (do))
+    (let plen (call pctx_get ctx (const u64 120)))
+    (if (eq plen (const u64 0))
+      (do (return (ptr.null u8))) (do))
+    (let pay (cast wrap i64 (call pctx_get ctx (const u64 32))))
+    (if (le pay (const i64 0)) (do (return (ptr.null u8))) (do))
+    (let addr (bytes.data_addr pay))
+    (if (eq addr (const u64 0)) (do (return (ptr.null u8))) (do))
+    (return (ptr.from_u64 u8 addr)))
+
+  (fn anws_ctx_payload_copy
+    (doc "Copy the context-owned unmasked payload with two-phase buffer semantics.")
+    (params (ctx i64) (out (rawptr-mut u8)) (cap u64)
+            (out_len (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (ptr.is_null out_len) (do (return (call rc_invalid))) (do))
+    (ptr.store out_len (const u64 0))
+    (if (not (call pctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (eq (call pctx_get ctx (const u64 144)) (const u64 0))
+      (do (return (call rc_invalid))) (do))
+    (let pay (cast wrap i64 (call pctx_get ctx (const u64 32))))
+    (if (le pay (const i64 0)) (do (return (call rc_invalid))) (do))
+    (let plen (call pctx_get ctx (const u64 120)))
+    (return (call copy_from_bytes pay (const u64 0) plen out cap out_len)))
+
+  (fn anws_ctx_mask_key
+    (doc "Copy the 4 wire-order mask key bytes of the current frame into out[4].")
+    (params (ctx i64) (out (rawptr-mut u8)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (if (ptr.is_null out) (do (return (call rc_invalid))) (do))
+    (if (not (call pctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (eq (call pctx_get ctx (const u64 144)) (const u64 0))
+      (do (return (call rc_invalid))) (do))
+    (let mk (cast wrap u32 (call pctx_get ctx (const u64 136))))
+    (let base (ptr.to_u64 out))
+    (let p0 (ptr.from_u64 u8 base))
+    (let p1 (ptr.from_u64 u8 (add base (const u64 1))))
+    (let p2 (ptr.from_u64 u8 (add base (const u64 2))))
+    (let p3 (ptr.from_u64 u8 (add base (const u64 3))))
+    (ptr.store p0 (cast wrap u8 (band (shr mk (const u32 24)) (const u32 255))))
+    (ptr.store p1 (cast wrap u8 (band (shr mk (const u32 16)) (const u32 255))))
+    (ptr.store p2 (cast wrap u8 (band (shr mk (const u32 8)) (const u32 255))))
+    (ptr.store p3 (cast wrap u8 (band mk (const u32 255))))
+    (return (call rc_ok)))
+
+  ;; ------------------------------------------------------------------
   ;; Frame building and masking
   ;; ------------------------------------------------------------------
 
@@ -664,6 +1009,98 @@
     (params (data (rawptr u8)) (len u64) (bad_offset (rawptr-mut u64)))
     (ret i64) (effects alloc) (safety unsafe) (export c)
     (return (call utf8_validate_impl data len bad_offset)))
+
+  ;; ------------------------------------------------------------------
+  ;; Reusable UTF-8 validation context (reused scratch copy + SIMD scan)
+  ;;
+  ;; Carrier layout (32 bytes): 0 magic, 8 scratch bytes handle, 16 last_ok.
+  ;; ------------------------------------------------------------------
+
+  (fn uctx_ok (params (id i64)) (ret bool) (effects alloc)
+    (if (le id (const i64 0)) (do (return (const bool false))) (do))
+    (let a (bytes.data_addr id))
+    (if (eq a (const u64 0)) (do (return (const bool false))) (do))
+    (let p (unsafe (ptr.from_u64 u64 a)))
+    (return (eq (unsafe (ptr.load p)) (call magic_utf8_ctx))))
+
+  (fn uctx_get
+    (params (id i64) (off u64)) (ret u64) (effects alloc) (safety unsafe)
+    (let a (add (bytes.data_addr id) off))
+    (let p (ptr.from_u64 u64 a))
+    (return (ptr.load p)))
+
+  (fn uctx_set
+    (params (id i64) (off u64) (v u64)) (ret unit) (effects alloc) (safety unsafe)
+    (let a (add (bytes.data_addr id) off))
+    (let p (ptr.from_u64 u64 a))
+    (ptr.store p v)
+    (return (const unit)))
+
+  (fn anws_utf8_ctx_new
+    (doc "Create a reusable UTF-8 validation context (owns one scratch buffer).")
+    (params) (ret i64) (effects alloc) (safety unsafe) (export c)
+    (let c (call carrier_new (const u64 32)))
+    (if (le c (const i64 0)) (do (return (const i64 0))) (do))
+    (let sc (bytes.new (const u64 1024)))
+    (if (le sc (const i64 0)) (do (bytes.free c) (return (const i64 0))) (do))
+    (call uctx_set c (const u64 0) (call magic_utf8_ctx))
+    (call uctx_set c (const u64 8) (cast wrap u64 sc))
+    (call uctx_set c (const u64 16) (const u64 0))
+    (return c))
+
+  (fn anws_utf8_ctx_free
+    (params (ctx i64)) (ret unit) (effects alloc) (safety unsafe) (export c)
+    (if (not (call uctx_ok ctx)) (do (return (const unit))) (do))
+    (let sc (cast wrap i64 (call uctx_get ctx (const u64 8))))
+    (if (gt sc (const i64 0)) (do (bytes.free sc)) (do))
+    (call uctx_set ctx (const u64 0) (const u64 0))
+    (bytes.free ctx)
+    (return (const unit)))
+
+  (fn utf8_ctx_validate_impl
+    (params (ctx i64) (data (rawptr u8)) (len u64)
+            (bad (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe)
+    (if (not (ptr.is_null bad)) (do (ptr.store bad (const u64 0))) (do))
+    (if (not (call uctx_ok ctx)) (do (return (call rc_invalid))) (do))
+    (if (and (ptr.is_null data) (gt len (const u64 0)))
+      (do (return (call rc_invalid))) (do))
+    (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
+    (if (eq len (const u64 0)) (do (return (const i64 1))) (do))
+    (let sc (cast wrap i64 (call uctx_get ctx (const u64 8))))
+    (if (le sc (const i64 0)) (do (return (call rc_invalid))) (do))
+    (let tr (bytes.truncate sc (const u64 0)))
+    (if (not tr) (do (return (call rc_nomem))) (do))
+    (let ap (bytes.append_raw sc data len))
+    (if (not ap) (do (return (call rc_nomem))) (do))
+    (let s (bytes.slice_to_string_unchecked sc (const u64 0) len))
+    (let r (call feed_bytes s (const u64 0) len (call state_new)))
+    (let ok (get r ok))
+    (let boff (get r bad_off))
+    (let need (get r need))
+    (drop r)
+    (if (not (ptr.is_null bad)) (do (ptr.store bad boff)) (do))
+    (if (and ok (eq need (const u32 0)))
+      (do
+        (call uctx_set ctx (const u64 16) (const u64 1))
+        (return (const i64 1)))
+      (do))
+    (call uctx_set ctx (const u64 16) (const u64 0))
+    (return (const i64 0)))
+
+  (fn anws_utf8_ctx_validate
+    (doc "Reusable-context UTF-8 validation: 1 valid, 0 invalid, negative on bad args.")
+    (params (ctx i64) (data (rawptr u8)) (len u64))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (let dp (ptr.null u64))
+    (return (call utf8_ctx_validate_impl ctx data len dp)))
+
+  (fn anws_utf8_ctx_validate_ex
+    (doc "Like anws_utf8_ctx_validate; stores first invalid byte offset.")
+    (params (ctx i64) (data (rawptr u8)) (len u64)
+            (bad_offset (rawptr-mut u64)))
+    (ret i64) (effects alloc) (safety unsafe) (export c)
+    (return (call utf8_ctx_validate_impl ctx data len bad_offset)))
 
   ;; ------------------------------------------------------------------
   ;; Close payload parsing/building

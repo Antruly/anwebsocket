@@ -168,6 +168,67 @@ const uint8_t *anws_result_payload_ptr(anws_result result);
 int64_t anws_result_payload_copy(anws_result result, uint8_t *out, size_t cap,
                                  size_t *out_len);
 
+/*
+ * Reusable parser context (lower-overhead incremental API).
+ *
+ * The context owns a reusable pending-input buffer and a reusable unmasked
+ * payload buffer.  anws_ctx_feed() appends caller bytes to the pending buffer
+ * (copying them once); repeated feeds preserve any incomplete trailing frame.
+ * anws_ctx_step() parses at most one frame from the pending buffer.
+ * In steady state no heap allocation happens per frame once the buffers have
+ * grown to the working set.
+ *
+ * anws_ctx_feed() returns ANWS_RC_OK (0) and sets *out_consumed (optional) to
+ * len on success, or a negative ANWS_RC_* error.  While the context is in the
+ * sticky protocol-error state, feed accepts no bytes (*out_consumed = 0).
+ *
+ * anws_ctx_step() returns ANWS_NEED_MORE (0; *out_consumed = 0 and the
+ * buffered bytes stay pending), ANWS_FRAME_READY (1; one frame was removed
+ * from the pending buffer and *out_consumed = frame_len), ANWS_ERROR (2; the
+ * pending bytes were discarded and *out_consumed is the discarded byte count
+ * on the transition, 0 afterwards; sticky until reset), or a negative
+ * ANWS_RC_* error.  When out is non-NULL on FRAME_READY it is filled with the
+ * frame snapshot; otherwise use anws_ctx_info().  max_frame_size is checked
+ * once the complete frame header (including any mask key) is buffered.
+ *
+ * Ownership/lifetime: feed never retains the caller buffer.  The payload
+ * pointer in anws_frame_info and returned by anws_ctx_payload_ptr() refers to
+ * context-owned memory (NULL for an empty payload) valid until the next
+ * anws_ctx_feed(), anws_ctx_step(), anws_ctx_reset() or anws_ctx_free() on the
+ * same context.  Unmasked payload bytes are a private copy.
+ */
+typedef struct anws_frame_info {
+    uint64_t fin;
+    uint64_t rsv1;
+    uint64_t rsv2;
+    uint64_t rsv3;
+    uint64_t opcode;
+    uint64_t masked;
+    uint64_t header_len;
+    uint64_t payload_len;
+    uint64_t frame_len;
+    uint64_t mask_key;      /* wire-order key in the low 32 bits */
+    const uint8_t *payload; /* context-owned copy, NULL when payload_len == 0 */
+} anws_frame_info;
+
+typedef int64_t anws_pctx;
+anws_pctx anws_ctx_new(uint64_t max_frame_size);
+anws_pctx anws_ctx_new_ex(uint64_t max_frame_size, uint32_t role,
+                          uint32_t flags);
+void anws_ctx_free(anws_pctx ctx);
+int64_t anws_ctx_reset(anws_pctx ctx);
+uint64_t anws_ctx_max_frame_size(anws_pctx ctx);
+int64_t anws_ctx_error(anws_pctx ctx);
+int64_t anws_ctx_feed(anws_pctx ctx, const uint8_t *data, size_t len,
+                      size_t *out_consumed);
+int64_t anws_ctx_step(anws_pctx ctx, anws_frame_info *out,
+                      size_t *out_consumed);
+int64_t anws_ctx_info(anws_pctx ctx, anws_frame_info *out);
+const uint8_t *anws_ctx_payload_ptr(anws_pctx ctx);
+int64_t anws_ctx_payload_copy(anws_pctx ctx, uint8_t *out, size_t cap,
+                              size_t *out_len);
+int64_t anws_ctx_mask_key(anws_pctx ctx, uint8_t *out);
+
 /* -------------------- Frame building and masking -------------------- */
 
 uint64_t anws_frame_wire_size(size_t payload_len, bool masked);
@@ -192,6 +253,21 @@ int64_t anws_utf8_validate(const uint8_t *data, size_t len);
  * valid or when the input is only a truncated trailing sequence). */
 int64_t anws_utf8_validate_ex(const uint8_t *data, size_t len,
                               size_t *bad_offset);
+
+/*
+ * Reusable UTF-8 validation context.  The context owns one scratch buffer
+ * reused across calls; input bytes are copied into it before the SIMD
+ * validator runs, so no allocation happens per call in steady state.  It uses
+ * the same strict RFC 3629 semantics and return values as
+ * anws_utf8_validate()/_ex(); the handle is single-threaded.
+ */
+typedef int64_t anws_utf8_ctx;
+anws_utf8_ctx anws_utf8_ctx_new(void);
+void anws_utf8_ctx_free(anws_utf8_ctx ctx);
+int64_t anws_utf8_ctx_validate(anws_utf8_ctx ctx, const uint8_t *data,
+                               size_t len);
+int64_t anws_utf8_ctx_validate_ex(anws_utf8_ctx ctx, const uint8_t *data,
+                                  size_t len, size_t *bad_offset);
 
 /* -------------------- Close payloads -------------------- */
 

@@ -135,6 +135,94 @@ int main(void) {
     anws_parser_free(cp);
     anws_parser_free(p);
 
+    /* Reusable parser context (steady state and partial feeding). */
+    anws_ctx pctx = anws_ctx_new(1024);
+    CHECK(pctx > 0 && anws_ctx_max_frame_size(pctx) == 1024,
+          "reusable ctx new");
+    size_t feed_used = 99;
+    CHECK(anws_ctx_feed(pctx, hello, sizeof(hello), &feed_used) == ANWS_RC_OK &&
+              feed_used == sizeof(hello),
+          "reusable ctx feed");
+    anws_frame_info info;
+    memset(&info, 0, sizeof(info));
+    size_t step_used = 99;
+    CHECK(anws_ctx_step(pctx, &info, &step_used) == ANWS_FRAME_READY &&
+              step_used == sizeof(hello),
+          "reusable ctx step");
+    CHECK(info.fin == 1 && info.rsv1 == 0 && info.rsv2 == 0 &&
+              info.rsv3 == 0 && info.opcode == ANWS_OPCODE_TEXT &&
+              info.masked == 1 && info.header_len == 6 &&
+              info.payload_len == 5 && info.frame_len == 11 &&
+              (info.mask_key & 0xffffffffu) == 0x37fa213du,
+          "reusable ctx info fields");
+    CHECK(info.payload != NULL && memcmp(info.payload, "Hello", 5) == 0 &&
+              anws_ctx_payload_ptr(pctx) == info.payload,
+          "reusable ctx payload");
+    CHECK(anws_ctx_payload_copy(pctx, buf, sizeof(buf), &out_len) ==
+                  ANWS_RC_OK &&
+              out_len == 5 && memcmp(buf, "Hello", 5) == 0,
+          "reusable ctx payload copy");
+    CHECK(anws_ctx_step(pctx, NULL, &step_used) == ANWS_NEED_MORE &&
+              step_used == 0 && anws_ctx_error(pctx) == ANWS_ERR_NONE,
+          "reusable ctx need more");
+    CHECK(anws_ctx_reset(pctx) == ANWS_RC_OK, "reusable ctx reset");
+    for (size_t i = 0; i < sizeof(hello); i++) {
+        feed_used = 77;
+        CHECK(anws_ctx_feed(pctx, hello + i, 1, &feed_used) == ANWS_RC_OK &&
+                  feed_used == 1,
+              "reusable ctx byte feed");
+        step_used = 77;
+        int64_t st = anws_ctx_step(pctx, NULL, &step_used);
+        if (i + 1 < sizeof(hello)) {
+            CHECK(st == ANWS_NEED_MORE && step_used == 0,
+                  "reusable ctx byte need more");
+        } else {
+            CHECK(st == ANWS_FRAME_READY && step_used == sizeof(hello) &&
+                      anws_ctx_info(pctx, &info) == ANWS_RC_OK &&
+                      info.opcode == ANWS_OPCODE_TEXT && info.payload_len == 5,
+                  "reusable ctx byte ready");
+        }
+    }
+    anws_ctx_free(pctx);
+    anws_ctx_free(0);
+    CHECK(anws_ctx_reset(0) == ANWS_RC_INVALID_ARGUMENT &&
+              anws_ctx_error(0) == -1 &&
+              anws_ctx_feed(0, NULL, 0, NULL) == ANWS_RC_INVALID_ARGUMENT &&
+              anws_ctx_step(0, NULL, NULL) == ANWS_RC_INVALID_ARGUMENT &&
+              anws_ctx_payload_ptr(0) == NULL &&
+              anws_ctx_mask_key(0, NULL) == ANWS_RC_INVALID_ARGUMENT,
+          "reusable ctx invalid handles");
+    static const uint8_t big_hdr[8] = {0x82, 0xfe, 0x03, 0xe8,
+                                       0x01, 0x02, 0x03, 0x04};
+    anws_ctx mctx = anws_ctx_new(4);
+    CHECK(mctx > 0 &&
+              anws_ctx_feed(mctx, big_hdr, sizeof(big_hdr), &feed_used) ==
+                  ANWS_RC_OK &&
+              anws_ctx_step(mctx, &info, &step_used) == ANWS_ERROR &&
+              anws_ctx_error(mctx) == ANWS_ERR_FRAME_TOO_BIG &&
+              step_used == sizeof(big_hdr),
+          "reusable ctx header max_frame error");
+    anws_ctx_free(mctx);
+
+    /* Reusable UTF-8 validation context. */
+    anws_ctx uctx = anws_utf8_ctx_new();
+    CHECK(uctx > 0, "utf8 ctx new");
+    CHECK(anws_utf8_ctx_validate(uctx, (const uint8_t *)"hello", 5) == 1 &&
+              anws_utf8_ctx_validate(uctx, (const uint8_t *)"\xff", 1) == 0 &&
+              anws_utf8_ctx_validate(uctx, NULL, 0) == 1 &&
+              anws_utf8_ctx_validate(uctx, NULL, 1) ==
+                  ANWS_RC_INVALID_ARGUMENT,
+          "utf8 ctx validate");
+    size_t uoff = 99;
+    CHECK(anws_utf8_ctx_validate_ex(uctx, (const uint8_t *)"ab\xff", 3,
+                                    &uoff) == 0 &&
+              uoff == 2,
+          "utf8 ctx bad offset");
+    anws_utf8_ctx_free(uctx);
+    anws_utf8_ctx_free(0);
+    CHECK(anws_utf8_ctx_validate(0, NULL, 0) == ANWS_RC_INVALID_ARGUMENT,
+          "utf8 ctx invalid handle");
+
     memset(buf, 0, sizeof(buf));
     out_len = 0;
     CHECK(anws_error_name(ANWS_ERR_INVALID_UTF8, NULL, 0, &out_len) ==
