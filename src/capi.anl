@@ -1231,11 +1231,15 @@
     (let ccode (get ci code))
     (let creason (get ci reason))
     (drop ci)
-    (bytes.free hb)
     (if (not (ptr.is_null out_code))
       (do (ptr.store out_code (cast wrap u16 ccode))) (do))
-    (if (not cvalid) (do (return (cast wrap i64 cerr))) (do))
-    (return (call copy_from_string creason reason cap reason_len)))
+    (if (not cvalid)
+      (do (bytes.free hb) (return (cast wrap i64 cerr)))
+      (do))
+    ;; creason is a view into hb; copy before releasing hb.
+    (let crc (call copy_from_string creason reason cap reason_len))
+    (bytes.free hb)
+    (return crc))
 
   (fn anws_close_build
     (doc "Build a close payload with encode_close_payload semantics.")

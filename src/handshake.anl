@@ -423,8 +423,10 @@
         (let swb (if (gt (get offer server_wb) (const u32 0))
           (call min_wb (get offer server_wb) opt_swb)
           (const u32 15)))
-        ;; Enforce 8..15 after min with opts (0 opts means default 15).
-        (if (lt swb (const u32 8)) (do (set swb (const u32 8))) (do))
+        ;; zlib raw streams require 9..15; never advertise 8.  A server option
+        ;; of 8 is rounded up to 9 (a smaller window than the client's offer is
+        ;; allowed, and 9 satisfies the client's 8..15 bound).
+        (if (lt swb (const u32 9)) (do (set swb (const u32 9))) (do))
         (let include_swb (gt (get offer server_wb) (const u32 0)))
         (let cwb (const u32 15))
         (let include_cwb (const bool false))
@@ -433,7 +435,7 @@
           (set cwb (if (gt (get offer client_wb) (const u32 0))
             (call min_wb (get offer client_wb) opt_cwb)
             opt_cwb))
-          (if (lt cwb (const u32 8)) (do (set cwb (const u32 8))) (do)))
+          (if (lt cwb (const u32 9)) (do (set cwb (const u32 9))) (do)))
           (do))
         ;; RFC 7692 §7.1.1.1: the server must not return
         ;; client_no_context_takeover unless the client offered it.  The server
