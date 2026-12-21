@@ -1,8 +1,10 @@
-(uvb 1
+(anlbind 1
   (id anwebsocket)
   (target "x86_64-unknown-linux-gnu")
   (c-abi sysv-amd64-v1)
-  (library (runtime-name "libcrypto.so.3") (link-name "crypto"))
+  (library
+    (runtime-name "libcrypto.so.3")
+    (link-name "crypto"))
   (functions
     (fn sha1
       (symbol "anws_sha1")

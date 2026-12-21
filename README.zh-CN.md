@@ -36,7 +36,7 @@ src/
   handshake.anl  服务端/客户端 Upgrade 握手与扩展协商
   conn.anl       连接状态机、事件队列、收发 API
   main.anl       行式测试/诊断 CLI
-ffi/             OpenSSL SHA-1 + zlib 桥接与 .uvb/ABI 绑定
+ffi/             OpenSSL SHA-1 + zlib 桥接与 .anlbind/ABI 绑定
 tests/           logic_test.anl 与 Python 向量/Autobahn/压缩/split/fuzz 测试
 tests/bench/     uWS WebSocketProtocol 基准、AnLang 基准与驱动
 docs/            COMPLIANCE.md、BENCHMARKS.md
@@ -64,7 +64,7 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 ```
 
 `scripts/build_anl.sh` 使用 `anlangc ffi-emit-llvm` 与
-`ffi/x86_64-linux.uvabi`、`ffi/anwebsocket.uvb`，编译
+`ffi/x86_64-linux.anlabi`、`ffi/anwebsocket.anlbind`，编译
 `ffi/anwebsocket_bridge.c`，再用 clang 链接 `libanlangrt.a`（依次探测 `anlangc`
 同目录、`build/libanlangrt.a`、`/home/zwy/projects/AnLangCode/build/`）。可用
 `RUNTIME_LIB=/path/to/libanlangrt.a` 显式指定。

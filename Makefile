@@ -44,7 +44,7 @@ check: prepare
 	@for f in src/model.anl src/crypto.anl src/utf8val.anl src/mask.anl \
 	          src/frame.anl src/deflate.anl src/handshake.anl src/conn.anl \
 	          src/main.anl tests/logic_test.anl tests/bench/bench_anwebsocket.anl; do \
-	  $(ANLANGC) ffi-check ffi/x86_64-linux.uvabi ffi/anwebsocket.uvb "$$f" || exit 1; \
+	  $(ANLANGC) ffi-check ffi/x86_64-linux.anlabi ffi/anwebsocket.anlbind "$$f" || exit 1; \
 	done
 
 fmt: prepare

@@ -49,7 +49,7 @@ REPEATS=3 ROUNDS=15 ./tests/bench/run_bench.sh
 `ANLANGC` defaults to `/home/zwy/projects/wsrpc-refs/toolchain/anlangc` and
 `ANLANG_STD` to `/home/zwy/projects/wsrpc-refs/toolchain/std`. The build script
 `scripts/build_anl.sh` runs `anlangc ffi-emit-llvm` with
-`ffi/x86_64-linux.uvabi` and `ffi/anwebsocket.uvb`, then links the C bridge with
+`ffi/x86_64-linux.anlabi` and `ffi/anwebsocket.anlbind`, then links the C bridge with
 clang, `-lz -lcrypto`, and the AnLang runtime archive (`RUNTIME_LIB`, probed
 next to `anlangc`, `build/libanlangrt.a`, or the workspace compiler build).
 

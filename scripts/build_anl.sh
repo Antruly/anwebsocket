@@ -19,7 +19,7 @@ if [ ! -f "$bridge_obj" ] || [ "$ROOT/ffi/anwebsocket_bridge.c" -nt "$bridge_obj
 fi
 tmp_ll="$ROOT/build/anws_build_$$.ll"
 "$ANLANGC" --cpu "$CPU" ffi-emit-llvm \
-  "$ROOT/ffi/x86_64-linux.uvabi" "$ROOT/ffi/anwebsocket.uvb" "$src" "$tmp_ll"
+  "$ROOT/ffi/x86_64-linux.anlabi" "$ROOT/ffi/anwebsocket.anlbind" "$src" "$tmp_ll"
 if [ -z "$RUNTIME_LIB" ]; then
   if [ -f "$(dirname "$ANLANGC")/libanlangrt.a" ]; then
     RUNTIME_LIB="$(dirname "$ANLANGC")/libanlangrt.a"

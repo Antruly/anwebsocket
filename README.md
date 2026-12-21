@@ -38,7 +38,7 @@ src/
   handshake.anl  server/client Upgrade handshake and extension negotiation
   conn.anl       connection state machine, event queue, send/receive API
   main.anl       line-oriented test/diagnostic CLI
-ffi/             OpenSSL SHA-1 + zlib bridge and .uvb/ABI bindings
+ffi/             OpenSSL SHA-1 + zlib bridge and .anlbind/ABI bindings
 tests/           logic_test.anl, Python vector/Autobahn/compression/split/fuzz suites
 tests/bench/     uWS WebSocketProtocol harness, AnLang benchmark, driver
 docs/            COMPLIANCE.md, BENCHMARKS.md
@@ -67,7 +67,7 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
 ```
 
 `scripts/build_anl.sh` runs `anlangc ffi-emit-llvm` with
-`ffi/x86_64-linux.uvabi` and `ffi/anwebsocket.uvb`, compiles
+`ffi/x86_64-linux.anlabi` and `ffi/anwebsocket.anlbind`, compiles
 `ffi/anwebsocket_bridge.c`, and links clang + `libanlangrt.a` (probed next to
 `anlangc`, `build/libanlangrt.a`, or `/home/zwy/projects/AnLangCode/build/`).
 Set `RUNTIME_LIB=/path/to/libanlangrt.a` to override.
