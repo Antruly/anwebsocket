@@ -158,6 +158,24 @@
     (field payload string)
     (field reason string))
 
+  ;; Internal zero-copy event record view (C ABI fast poll): payload/reason are
+  ;; either a bytes-handle span (handle > 0), a pinned string id (handle < 0)
+  ;; or empty (handle == 0).  p_own/r_own means the handle is owned by the
+  ;; event record and must be freed by the consumer after reading.
+  (type struct ws_event_ref
+    (field kind u32)
+    (field opcode u32)
+    (field code u32)
+    (field flags u32)
+    (field p_handle i64)
+    (field p_off u64)
+    (field p_len u64)
+    (field p_own bool)
+    (field r_handle i64)
+    (field r_off u64)
+    (field r_len u64)
+    (field r_own bool))
+
   ;; Handshake configuration and result.
   (type struct ws_server_opts
     (field subprotocol string)
@@ -177,6 +195,26 @@
     (field server_no_context_takeover bool)
     (field client_max_window_bits u32)
     (field server_max_window_bits u32))
+
+  ;; Resolved outbox span (heap outbox handle or inline core region).
+  (type struct ws_out_span
+    (field handle i64)
+    (field off u64)
+    (field len u64))
+
+  ;; Deferred single-frame outbox descriptor (C ABI zero-extra-copy path).
+  (type struct ws_out_desc
+    (field active bool)
+    (field opcode u32)
+    (field fin bool)
+    (field rsv1 bool)
+    (field masked bool)
+    (field mask_key u32)
+    (field src_h i64)
+    (field src_off u64)
+    (field src_len u64)
+    (field hdr_len u64)
+    (field total u64))
 
   (type struct ws_handshake
     (field ok bool)

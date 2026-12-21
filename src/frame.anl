@@ -266,7 +266,7 @@
       (field next_off (add poff plen)))))
 
   ;; Append a frame header (without payload) to a bytes handle.
-  (fn append_frame_header
+  (fn append_frame_header (inline)
     (params (h i64) (op u32) (fin bool) (rsv1 bool) (plen u64)
             (masked bool) (mk u32))
     (ret unit)
@@ -307,7 +307,7 @@
   ;; Append one complete frame whose payload is `payload` to `out_h`.
   ;; `pat_h` is a caller-owned scratch handle used when `masked` is true.
   ;; Returns the number of bytes appended.
-  (fn append_frame_string
+  (fn append_frame_string (inline)
     (params (out_h i64) (op u32) (fin bool) (rsv1 bool) (payload string)
             (masked bool) (mk u32) (pat_h i64))
     (ret u64)
@@ -327,7 +327,7 @@
   ;; Append one complete frame whose payload is the byte range
   ;; `src_h[src_off .. src_off+src_len)` to `out_h`.  The range is clamped to
   ;; `src_h`'s length.  `pat_h` is required when `masked` is true.
-  (fn append_frame_range
+  (fn append_frame_range (inline)
     (params (out_h i64) (op u32) (fin bool) (rsv1 bool)
             (src_h i64) (src_off u64) (src_len u64)
             (masked bool) (mk u32) (pat_h i64))

@@ -23,10 +23,15 @@
   (import "crypto.anl" (only client_key))
   (import "conn.anl"
     (only ws_conn_new ws_conn_free ws_conn_state ws_conn_apply_negotiated
-          ws_recv ws_has_event ws_next_event ws_send_text ws_send_binary
+          ws_recv ws_has_event ws_next_event ws_next_event_ref ws_send_text ws_send_binary
+          ws_send_text_out ws_send_binary_out
           ws_send_ping ws_send_pong ws_send_close ws_flush ws_conn_out_len
+          ws_conn_outbuf ws_conn_out_reset ws_conn_out_desc
+          ws_conn_out_desc_clear ws_conn_note_span ws_send_close_out
+          ws_conn_out_span ws_conn_capi_get ws_conn_capi_set ws_conn_valid
           ws_out_append ws_conn_set_mask_key ws_conn_set_paused ws_conn_paused
-          ws_conn_timeout_close ws_send_begin ws_send_write ws_send_end))
+          ws_conn_timeout_close ws_send_begin ws_send_write ws_send_end
+          ws_send_write_out ws_send_end_out))
 
   ;; Stack bytes-handle mirror for zero-copy views over caller memory.  The
   ;; documented bytes handle header is {data pointer, len, cap}; the unchecked
@@ -178,16 +183,13 @@
         (ptr.store out_len (const u64 0))
         (return (const i64 0)))
       (do))
-    (let b (bytes.new (add n (const u64 1))))
-    (if (le b (const i64 0))
-      (do (return (call rc_nomem)))
-      (do))
-    (let ap (bytes.append_str b s))
-    (if (not ap)
-      (do (bytes.free b) (return (call rc_nomem)))
-      (do))
-    (let cp (bytes.copy_to_raw b (const u64 0) out n))
-    (bytes.free b)
+    (let oa (unsafe (ptr.to_u64 out)))
+    (let fb (make capi_bh
+      (field data oa)
+      (field len cap)
+      (field cap cap)))
+    (let dh (cast wrap i64 (unsafe (ptr.to_u64 (addr fb)))))
+    (let cp (unsafe (bytes.copy_from_str_unchecked dh (const u64 0) s (const u64 0) n)))
     (if (not cp)
       (do
         (ptr.store out_len (const u64 0))
@@ -195,8 +197,7 @@
       (do))
     (if (ge cap (add n (const u64 1)))
       (do
-        (let a2 (unsafe (ptr.to_u64 out)))
-        (let p2 (unsafe (ptr.from_u64 u8 (add a2 n))))
+        (let p2 (unsafe (ptr.from_u64 u8 (add oa n))))
         (unsafe (ptr.store p2 (const u8 0))))
       (do))
     (ptr.store out_len n)
@@ -1712,28 +1713,28 @@
   ;; ==================================================================
 
   (fn magic_hs (params) (ret u64) (effects) (return (const u64 4705794676157862000)))
-  (fn magic_conn (params) (ret u64) (effects) (return (const u64 4705794676157862001)))
+  (fn magic_conn (params) (ret u64) (effects) (return (const u64 1380271955)))
 
-  (fn opt_u64
+  (fn opt_u64 (inline)
     (params (p (rawptr u8)) (off u64))
     (ret u64) (effects alloc) (safety unsafe)
     (let a (add (ptr.to_u64 p) off))
     (return (ptr.load (ptr.from_u64 u64 a))))
 
-  (fn opt_u32
+  (fn opt_u32 (inline)
     (params (p (rawptr u8)) (off u64))
     (ret u32) (effects alloc) (safety unsafe)
     (let a (add (ptr.to_u64 p) off))
     (return (ptr.load (ptr.from_u64 u32 a))))
 
-  (fn opt_put_u64
+  (fn opt_put_u64 (inline)
     (params (p (rawptr-mut u8)) (off u64) (v u64))
     (ret unit) (effects alloc) (safety unsafe)
     (let a (add (ptr.to_u64 p) off))
     (ptr.store (ptr.from_u64 u64 a) v)
     (return (const unit)))
 
-  (fn opt_put_u32
+  (fn opt_put_u32 (inline)
     (params (p (rawptr-mut u8)) (off u64) (v u32))
     (ret unit) (effects alloc) (safety unsafe)
     (let a (add (ptr.to_u64 p) off))
@@ -2029,12 +2030,11 @@
   ;; 40 has_deadline, 48 default close timeout ms, 56 reserved.
   (fn rc_again (params) (ret i64) (effects) (return (const i64 -5)))
 
-  (fn conn_ok (params (id i64)) (ret bool) (effects alloc)
-    (if (le id (const i64 0)) (do (return (const bool false))) (do))
-    (return (eq (call c_rd id (const u64 0)) (call magic_conn))))
+  (fn conn_ok (inline) (params (id i64)) (ret bool) (effects alloc)
+    (return (call ws_conn_valid id)))
 
-  (fn conn_ws (params (id i64)) (ret i64) (effects alloc)
-    (return (call c_rd_i64 id (const u64 8))))
+  (fn conn_ws (inline) (params (id i64)) (ret i64) (effects alloc)
+    (return id))
 
   (fn anws_conn_new
     (doc "Create a connection handle from anws_conn_options (NULL = server defaults).")
@@ -2079,36 +2079,17 @@
       (field validate_utf8 (ne (band flags (const u32 8)) (const u32 0)))))
     (let wh (call ws_conn_new role wo))
     (if (le wh (const i64 0)) (do (return (const i64 0))) (do))
-    (let c (call carrier_new (const u64 96)))
-    (if (le c (const i64 0)) (do (call ws_conn_free wh) (return (const i64 0))) (do))
-    (let ph (bytes.new (const u64 256)))
-    (let rh (bytes.new (const u64 256)))
-    (if (or (le ph (const i64 0)) (le rh (const i64 0))) (do
-      (if (gt ph (const i64 0)) (do (bytes.free ph)) (do))
-      (if (gt rh (const i64 0)) (do (bytes.free rh)) (do))
-      (bytes.free c)
-      (call ws_conn_free wh)
-      (return (const i64 0))) (do))
-    (call c_wr c (const u64 0) (call magic_conn))
-    (call c_wr c (const u64 8) (cast wrap u64 wh))
-    (call c_wr c (const u64 16) (cast wrap u64 ph))
-    (call c_wr c (const u64 24) (cast wrap u64 rh))
-    (call c_wr c (const u64 32) (const u64 0))
-    (call c_wr c (const u64 40) (const u64 0))
-    (call c_wr c (const u64 48) timeout)
-    (return c))
+    (call ws_conn_capi_set wh (const u64 4) (cast wrap i64 timeout))
+    (return wh))
 
   (fn anws_conn_free
     (params (conn i64)) (ret unit) (effects alloc) (export c)
     (if (not (call conn_ok conn)) (do (return (const unit))) (do))
-    (let wh (call conn_ws conn))
-    (if (gt wh (const i64 0)) (do (call ws_conn_free wh)) (do))
-    (let ph (call c_rd_i64 conn (const u64 16)))
+    (let ph (call ws_conn_capi_get conn (const u64 0)))
     (if (gt ph (const i64 0)) (do (bytes.free ph)) (do))
-    (let rh (call c_rd_i64 conn (const u64 24)))
+    (let rh (call ws_conn_capi_get conn (const u64 1)))
     (if (gt rh (const i64 0)) (do (bytes.free rh)) (do))
-    (call c_wr conn (const u64 0) (const u64 0))
-    (bytes.free conn)
+    (call ws_conn_free conn)
     (return (const unit)))
 
   (fn anws_conn_apply_handshake
@@ -2154,39 +2135,148 @@
     (if (call ws_has_event (call conn_ws conn)) (do (return (const i64 1))) (do))
     (return (const i64 0)))
 
+  ;; Write a canonical RFC 6455 frame header (plus mask key when masked) into
+  ;; caller memory; returns the header length in bytes.
+  (fn write_hdr_raw
+    (params (out (rawptr-mut u8)) (op u32) (fin bool) (rsv1 bool)
+            (masked bool) (mk u32) (n u64))
+    (ret u64) (effects alloc) (safety unsafe)
+    (let base (ptr.to_u64 out))
+    (let b0 (bor (band op (const u32 15))
+                 (bor (if fin (const u32 128) (const u32 0))
+                      (if rsv1 (const u32 64) (const u32 0)))))
+    (let mbit (if masked (const u32 128) (const u32 0)))
+    (let p0 (ptr.from_u64 u8 base))
+    (ptr.store p0 (cast wrap u8 b0))
+    (let p1 (ptr.from_u64 u8 (add base (const u64 1))))
+    (let base_len (const u64 2))
+    (if (lt n (const u64 126))
+      (do
+        (ptr.store p1 (cast wrap u8 (bor mbit (cast wrap u32 n)))))
+      (do
+        (if (le n (const u64 65535))
+          (do
+            (ptr.store p1 (cast wrap u8 (bor mbit (const u32 126))))
+            (let p2 (ptr.from_u64 u8 (add base (const u64 2))))
+            (let p3 (ptr.from_u64 u8 (add base (const u64 3))))
+            (ptr.store p2 (cast wrap u8 (band (shr n (const u64 8)) (const u64 255))))
+            (ptr.store p3 (cast wrap u8 (band n (const u64 255))))
+            (set base_len (const u64 4)))
+          (do
+            (ptr.store p1 (cast wrap u8 (bor mbit (const u32 127))))
+            (let j (const u64 0))
+            (while (lt j (const u64 8)) (do
+              (let sh (sub (const u64 56) (shl j (const u64 3))))
+              (let pj (ptr.from_u64 u8 (add base (add (const u64 2) j))))
+              (ptr.store pj (cast wrap u8 (band (shr n sh) (const u64 255))))
+              (set j (add j (const u64 1)))))
+            (set base_len (const u64 10))))))
+    (let hlen (if masked (add base_len (const u64 4)) base_len))
+    (if masked
+      (do
+        (let k0 (band (shr mk (const u32 24)) (const u32 255)))
+        (let k1 (band (shr mk (const u32 16)) (const u32 255)))
+        (let k2 (band (shr mk (const u32 8)) (const u32 255)))
+        (let k3 (band mk (const u32 255)))
+        (let pk0 (ptr.from_u64 u8 (add base base_len)))
+        (let pk1 (ptr.from_u64 u8 (add base (add base_len (const u64 1)))))
+        (let pk2 (ptr.from_u64 u8 (add base (add base_len (const u64 2)))))
+        (let pk3 (ptr.from_u64 u8 (add base (add base_len (const u64 3)))))
+        (ptr.store pk0 (cast wrap u8 k0))
+        (ptr.store pk1 (cast wrap u8 k1))
+        (ptr.store pk2 (cast wrap u8 k2))
+        (ptr.store pk3 (cast wrap u8 k3)))
+      (do))
+    (return hlen))
+
+  (fn ensure_event_scratch
+    (params (conn i64) (idx u64))
+    (ret i64)
+    (effects alloc)
+    (let h (call ws_conn_capi_get conn idx))
+    (if (gt h (const i64 0)) (do (return h)) (do))
+    (set h (bytes.new (const u64 256)))
+    (if (gt h (const i64 0)) (do (call ws_conn_capi_set conn idx h)) (do))
+    (return h))
+
+  ;; Resolve a ws_event_ref payload/reason reference to a C pointer, copying
+  ;; owned or pinned fallback data into the connection's reusable scratch
+  ;; buffer.  Zero-copy spans return a direct pointer into connection memory.
+  (fn event_span_ptr
+    (params (scratch_h i64) (handle i64) (off u64) (len u64) (own bool))
+    (ret u64) (effects alloc) (safety unsafe)
+    (if (eq len (const u64 0)) (do (return (const u64 0))) (do))
+    (if (gt handle (const i64 0)) (do
+      (let base (bytes.data_addr handle))
+      (if (not own) (do (return (add base off))) (do))
+      (if (le scratch_h (const i64 0)) (do (bytes.free handle) (return (const u64 0))) (do))
+      (let tr (bytes.truncate scratch_h (const u64 0)))
+      (let sb (make capi_bh
+        (field data (add base off))
+        (field len len)
+        (field cap len)))
+      (let sh (cast wrap i64 (ptr.to_u64 (addr sb))))
+      (let v (bytes.slice_to_string_unchecked sh (const u64 0) len))
+      (let ap (bytes.append_str scratch_h v))
+      (bytes.free handle)
+      (if ap (do (return (bytes.data_addr scratch_h))) (do))
+      (return (const u64 0)))
+      (do))
+    (if (lt handle (const i64 0)) (do
+      (if (le scratch_h (const i64 0)) (do (return (const u64 0))) (do))
+      (let pid (sub (const i64 0) handle))
+      (let pv (str.pinned pid))
+      (let tr2 (bytes.truncate scratch_h (const u64 0)))
+      (let ap2 (bytes.append_str scratch_h pv))
+      (str.unpin pid)
+      (if ap2 (do (return (bytes.data_addr scratch_h))) (do))
+      (return (const u64 0)))
+      (do))
+    (return (const u64 0)))
+
   (fn anws_conn_poll_event
-    (doc "Pop next event into *out (payload/reason point into conn-owned buffers until next poll/free).")
+    (doc "Pop next event into *out (payload/reason point into conn-owned buffers until next feed/poll/free).")
     (params (conn i64) (out (rawptr-mut u8)))
     (ret i64) (effects alloc) (safety unsafe) (export c)
     (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
     (if (ptr.is_null out) (do (return (call rc_invalid))) (do))
-    (if (not (call ws_has_event (call conn_ws conn))) (do (return (const i64 0))) (do))
-    (let e (call ws_next_event (call conn_ws conn)))
+    (let wh (call conn_ws conn))
+    (let e (call ws_next_event_ref wh))
     (let kind (get e kind))
+    (if (eq kind (const u32 0)) (do (drop e) (return (const i64 0))) (do))
     (let op (get e opcode))
     (let code (get e code))
     (let flags (get e flags))
-    (let payload (get e payload))
-    (let reason (get e reason))
+    (let ph (get e p_handle))
+    (let poff (get e p_off))
+    (let plen (get e p_len))
+    (let pown (get e p_own))
+    (let rh (get e r_handle))
+    (let roff (get e r_off))
+    (let rlen (get e r_len))
+    (let rown (get e r_own))
     (drop e)
-    (let ph (call c_rd_i64 conn (const u64 16)))
-    (let rh (call c_rd_i64 conn (const u64 24)))
-    (let okt0 (bytes.truncate ph (const u64 0)))
-    (let okt1 (bytes.truncate rh (const u64 0)))
-    (let plen (str.len payload))
-    (let rlen (str.len reason))
-    (if (gt plen (const u64 0)) (do
-      (let ok1 (bytes.append_str ph payload)))
+    (if (and (not pown) (gt ph (const i64 0)))
+      (do (call ws_conn_note_span wh ph poff plen))
       (do))
-    (if (gt rlen (const u64 0)) (do
-      (let ok2 (bytes.append_str rh reason)))
-      (do))
+    (let oph (if (and (gt plen (const u64 0))
+                      (or pown (lt ph (const i64 0))))
+                (call ensure_event_scratch conn (const u64 0))
+                (const i64 0)))
+    (let orh (if (and (gt rlen (const u64 0))
+                      (or rown (lt rh (const i64 0))))
+                (call ensure_event_scratch conn (const u64 1))
+                (const i64 0)))
+    (let paddr (if (gt plen (const u64 0))
+                 (call event_span_ptr oph ph poff plen pown)
+                 (const u64 0)))
+    (let raddr (if (gt rlen (const u64 0))
+                 (call event_span_ptr orh rh roff rlen rown)
+                 (const u64 0)))
     (call opt_put_u32 out (const u64 0) kind)
     (call opt_put_u32 out (const u64 4) op)
     (call opt_put_u32 out (const u64 8) code)
     (call opt_put_u32 out (const u64 12) flags)
-    (let paddr (if (gt plen (const u64 0)) (bytes.data_addr ph) (const u64 0)))
-    (let raddr (if (gt rlen (const u64 0)) (bytes.data_addr rh) (const u64 0)))
     (call opt_put_u64 out (const u64 16) paddr)
     (call opt_put_u64 out (const u64 24) plen)
     (call opt_put_u64 out (const u64 32) raddr)
@@ -2216,8 +2306,78 @@
     (if (lt cap n) (do
       (ptr.store out_len n)
       (return (call rc_small))) (do))
-    (let s (call ws_flush (call conn_ws conn)))
-    (return (call copy_from_string s out cap out_len)))
+    (let wh (call conn_ws conn))
+    (let desc (call ws_conn_out_desc wh))
+    (let dact (get desc active))
+    (if (eq n (const u64 0)) (do
+      (drop desc)
+      (call ws_conn_out_reset wh)
+      (if (and (not (ptr.is_null out)) (ge cap (const u64 1)))
+        (do
+          (let z0 (unsafe (ptr.to_u64 out)))
+          (let zp (unsafe (ptr.from_u64 u8 z0)))
+          (unsafe (ptr.store zp (const u8 0))))
+        (do))
+      (return (const i64 0))) (do))
+    (if dact (do
+      (let dop (get desc opcode))
+      (let dfin (get desc fin))
+      (let drsv1 (get desc rsv1))
+      (let dmasked (get desc masked))
+      (let dmk (get desc mask_key))
+      (let dsh (get desc src_h))
+      (let dso (get desc src_off))
+      (let dsl (get desc src_len))
+      (drop desc)
+      (let hdr (call write_hdr_raw out dop dfin drsv1 dmasked dmk dsl))
+      (if (gt dsl (const u64 0)) (do
+        (let doa (unsafe (ptr.to_u64 out)))
+        (let dst (unsafe (ptr.from_u64 u8 (add doa hdr))))
+        ;; Source is a bytes-handle span whose handle length may already have
+        ;; been trimmed; copy via a stack view spanning the raw bytes.
+        (let sbase (bytes.data_addr dsh))
+        (let sb (make capi_bh
+          (field data (add sbase dso))
+          (field len dsl)
+          (field cap dsl)))
+        (let sh (cast wrap i64 (unsafe (ptr.to_u64 (addr sb)))))
+        (let dcp (bytes.copy_to_raw sh (const u64 0) dst dsl))
+        (if (not dcp) (do (return (call rc_invalid))) (do))
+        (if dmasked (do
+          (let mok (unsafe (call mask_inplace_raw dst dsl dmk (const u32 0))))
+          (if (not mok) (do (return (call rc_invalid))) (do)))
+          (do)))
+        (do))
+      (if (ge cap (add n (const u64 1))) (do
+        (let oa2 (unsafe (ptr.to_u64 out)))
+        (let dnp (unsafe (ptr.from_u64 u8 (add oa2 n))))
+        (unsafe (ptr.store dnp (const u8 0))))
+        (do))
+      (call ws_conn_out_desc_clear wh)
+      (ptr.store out_len n)
+      (return (const i64 0))) (do))
+    (drop desc)
+    (let osp (call ws_conn_out_span wh))
+    (let osh (get osp handle))
+    (let oso (get osp off))
+    (drop osp)
+    (if (le osh (const i64 0)) (do (return (call rc_invalid))) (do))
+    (let obase (bytes.data_addr osh))
+    (let osb (make capi_bh
+      (field data (add obase oso))
+      (field len n)
+      (field cap n)))
+    (let oshv (cast wrap i64 (unsafe (ptr.to_u64 (addr osb)))))
+    (let cp (bytes.copy_to_raw oshv (const u64 0) out n))
+    (if (not cp) (do (return (call rc_invalid))) (do))
+    (if (ge cap (add n (const u64 1))) (do
+      (let oa (unsafe (ptr.to_u64 out)))
+      (let np (unsafe (ptr.from_u64 u8 (add oa n))))
+      (unsafe (ptr.store np (const u8 0))))
+      (do))
+    (call ws_conn_out_reset wh)
+    (ptr.store out_len n)
+    (return (const i64 0)))
 
   (fn conn_out_append
     (params (conn i64) (frame string))
@@ -2234,9 +2394,9 @@
     (if (and (ptr.is_null data) (gt len (const u64 0))) (do (return (call rc_invalid))) (do))
     (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
     (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
-    (let f (call ws_send_text (call conn_ws conn) s))
-    (if (eq (str.len f) (const u64 0)) (do (return (call rc_deflate))) (do))
-    (call conn_out_append conn f)
+    (let addr (if (eq len (const u64 0)) (const u64 0) (unsafe (ptr.to_u64 data))))
+    (let ok (call ws_send_text_out (call conn_ws conn) s addr))
+    (if (not ok) (do (return (call rc_deflate))) (do))
     (return (const i64 0)))
 
   (fn anws_conn_send_binary
@@ -2246,9 +2406,9 @@
     (if (and (ptr.is_null data) (gt len (const u64 0))) (do (return (call rc_invalid))) (do))
     (if (gt len (call max_input_len)) (do (return (call rc_invalid))) (do))
     (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
-    (let f (call ws_send_binary (call conn_ws conn) s))
-    (if (eq (str.len f) (const u64 0)) (do (return (call rc_deflate))) (do))
-    (call conn_out_append conn f)
+    (let addr (if (eq len (const u64 0)) (const u64 0) (unsafe (ptr.to_u64 data))))
+    (let ok (call ws_send_binary_out (call conn_ws conn) s addr))
+    (if (not ok) (do (return (call rc_deflate))) (do))
     (return (const i64 0)))
 
   (fn anws_conn_send_ping
@@ -2283,9 +2443,8 @@
       (do (return (call rc_invalid))) (do))
     (if (gt reason_len (const u64 123)) (do (return (call rc_invalid))) (do))
     (let s (if (eq reason_len (const u64 0)) "" (call raw_str_view reason reason_len)))
-    (let f (call ws_send_close (call conn_ws conn) code s))
-    (if (eq (str.len f) (const u64 0)) (do (return (call rc_invalid))) (do))
-    (call conn_out_append conn f)
+    (let ok (call ws_send_close_out (call conn_ws conn) code s))
+    (if (not ok) (do (return (call rc_invalid))) (do))
     (return (const i64 0)))
 
   (fn anws_conn_send_close_ex
@@ -2296,10 +2455,10 @@
     (let rc0 (call anws_conn_send_close conn code reason reason_len))
     (if (ne rc0 (const i64 0)) (do (return rc0)) (do))
     (let tmo (if (gt timeout_ms (const u64 0)) timeout_ms
-      (call c_rd conn (const u64 48))))
+      (cast wrap u64 (call ws_conn_capi_get conn (const u64 4)))))
     (if (gt tmo (const u64 0)) (do
-      (call c_wr conn (const u64 32) (add now_ms tmo))
-      (call c_wr conn (const u64 40) (const u64 1)))
+      (call ws_conn_capi_set conn (const u64 2) (cast wrap i64 (add now_ms tmo)))
+      (call ws_conn_capi_set conn (const u64 3) (const i64 1)))
       (do))
     (return (const i64 0)))
 
@@ -2308,10 +2467,11 @@
     (params (conn i64) (now_ms u64))
     (ret i64) (effects alloc) (export c)
     (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
-    (if (eq (call c_rd conn (const u64 40)) (const u64 0)) (do (return (const i64 0))) (do))
-    (let dl (call c_rd conn (const u64 32)))
+    (if (eq (call ws_conn_capi_get conn (const u64 3)) (const i64 0))
+      (do (return (const i64 0))) (do))
+    (let dl (cast wrap u64 (call ws_conn_capi_get conn (const u64 2))))
     (if (lt now_ms dl) (do (return (const i64 0))) (do))
-    (call c_wr conn (const u64 40) (const u64 0))
+    (call ws_conn_capi_set conn (const u64 3) (const i64 0))
     (let st (call ws_conn_timeout_close (call conn_ws conn)))
     (if (eq st (const u32 2)) (do (return (const i64 1))) (do))
     (return (const i64 0)))
@@ -2374,12 +2534,11 @@
     (if (ge (call ws_conn_out_len (call conn_ws conn)) (const u64 1048576))
       (do (return (call rc_again))) (do))
     (let s (if (eq len (const u64 0)) "" (call raw_str_view data len)))
-    (let f (call ws_send_write (call conn_ws conn) s))
+    (call ws_send_write_out (call conn_ws conn) s)
     (let st (call ws_conn_state (call conn_ws conn)))
     (if (ne st (const u32 0)) (do
       (if (eq st (const u32 3)) (do (return (call rc_deflate))) (do))
       (return (call rc_invalid))) (do))
-    (call conn_out_append conn f)
     (if (not (ptr.is_null out_consumed))
       (do (ptr.store out_consumed len)) (do))
     (return (const i64 0)))
@@ -2387,10 +2546,9 @@
   (fn anws_conn_send_end
     (params (conn i64)) (ret i64) (effects alloc) (export c)
     (if (not (call conn_ok conn)) (do (return (call rc_invalid))) (do))
-    (let f (call ws_send_end (call conn_ws conn)))
+    (call ws_send_end_out (call conn_ws conn))
     (let st (call ws_conn_state (call conn_ws conn)))
     (if (eq st (const u32 3)) (do (return (call rc_deflate))) (do))
-    (call conn_out_append conn f)
     (return (const i64 0)))
 
   ;; Streaming compression chunk helpers for raw zlib contexts.
