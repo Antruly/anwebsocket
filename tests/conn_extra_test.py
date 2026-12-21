@@ -7,7 +7,8 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from capi_smoke import (Capi, ConnOptions, ServerOptions, ClientOptions,
                         LIB, u8p, szp)
-from wslib import frame, frame_binary, frame_text, frame_ping, frame_close
+from wslib import (frame, frame_binary, frame_text, frame_ping,
+                   frame_pong, frame_close)
 
 PASS = 0
 FAIL = 0
@@ -296,6 +297,152 @@ def test_mask_csprng_and_events(c):
     c.lib.anws_conn_free(conn)
 
 
+
+def test_direct_inline_reuse_and_tail(c):
+    KEY = b"\x37\xfa\x21\x3d"
+    so = opts(0)
+    sc = c.lib.anws_conn_new(ctypes.byref(so))
+    # Several complete inline messages before polling exercise inline-arena
+    # overwrite protection (queued spans are detached into owned copies).
+    payloads = [b"", b"one", b"x" * 63, bytes(range(64)), b"m" * 1024]
+    wire = b"".join(frame_text(p, mask=KEY) for p in payloads)
+    check(c.conn_feed(sc, wire) == len(wire), "inline reuse feed consumed")
+    evs = c.conn_events(sc)
+    comp = [e[4] for e in evs if e[0] == 3]
+    check(comp == payloads, "inline reuse preserves queued event spans")
+    # Direct data frames followed by an incomplete tail transition to the
+    # buffered receive path without losing ordering.
+    fbeta = frame_text(b"beta", mask=KEY)
+    mixed = frame_text(b"alpha", mask=KEY) + fbeta[:7]
+    check(c.conn_feed(sc, mixed) == len(mixed), "direct+partial feed")
+    evs = c.conn_events(sc)
+    comp = [e[4] for e in evs if e[0] == 3]
+    check(comp == [b"alpha"] and not any(e[0] == 7 for e in evs),
+          "direct frame followed by partial tail")
+    rest = fbeta[7:]
+    check(c.conn_feed(sc, rest) == len(rest), "partial tail completion feed")
+    evs = c.conn_events(sc)
+    comp = [e[4] for e in evs if e[0] == 3]
+    check(comp == [b"beta"], "partial tail completes next feed")
+    c.lib.anws_conn_free(sc)
+
+
+def test_direct_control_and_close(c):
+    KEY = b"\x37\xfa\x21\x3d"
+    so = opts(0)
+    sc = c.lib.anws_conn_new(ctypes.byref(so))
+    ping = frame_ping(b"ping!", mask=KEY)
+    pong = frame_pong(b"pong!", mask=KEY)
+    check(c.conn_feed(sc, ping + pong) == len(ping + pong),
+          "direct ping+pong feed consumed")
+    evs = c.conn_events(sc)
+    check([e[0] for e in evs] == [4, 5] and
+          evs[0][4] == b"ping!" and evs[1][4] == b"pong!",
+          "direct ping/pong events: %r" % (evs,))
+    check(c.conn_out(sc) == b"\x8a\x05ping!", "direct auto pong frame")
+    # Close frame from open state: close event, auto close reply, closed state.
+    cl = frame_close(1000, b"bye", mask=KEY)
+    check(c.conn_feed(sc, cl) == len(cl), "direct close feed")
+    evs = c.conn_events(sc)
+    check(len(evs) == 1 and evs[0][0] == 6 and evs[0][2] == 1000 and
+          evs[0][5] == b"bye", "direct close event: %r" % (evs,))
+    check(c.lib.anws_conn_state(sc) == 2, "direct close state closed")
+    reply = c.conn_out(sc)
+    check(reply.startswith(b"\x88") and reply.endswith(b"\x03\xe8"),
+          "direct close auto reply: %r" % (reply,))
+    c.lib.anws_conn_free(sc)
+    # Close reply received in close_sent state still surfaces close event.
+    sc2 = c.lib.anws_conn_new(ctypes.byref(so))
+    check(c.lib.anws_conn_send_close(sc2, 1000, b"bye", 3) == 0,
+          "send close before peer reply")
+    c.conn_out(sc2)
+    check(c.conn_feed(sc2, cl) == len(cl), "close_sent feed close")
+    evs = c.conn_events(sc2)
+    check(len(evs) == 1 and evs[0][0] == 6 and evs[0][2] == 1000 and
+          evs[0][5] == b"bye", "close_sent event: %r" % (evs,))
+    check(c.lib.anws_conn_state(sc2) == 2, "close_sent state closed")
+    c.lib.anws_conn_free(sc2)
+
+
+def test_direct_errors(c):
+    KEY = b"\x37\xfa\x21\x3d"
+    so = opts(0)
+    # Invalid UTF-8 in a complete direct text frame.
+    sc = c.lib.anws_conn_new(ctypes.byref(so))
+    bad = frame_text(b"ok\xff", mask=KEY)
+    check(c.conn_feed(sc, bad) == len(bad), "invalid utf8 direct feed")
+    evs = c.conn_events(sc)
+    check(len(evs) == 1 and evs[0][0] == 7 and evs[0][2] == 2 and
+          c.lib.anws_conn_state(sc) == 3,
+          "invalid utf8 direct error event: %r" % (evs,))
+    c.lib.anws_conn_free(sc)
+    # One-byte close payload is invalid close (err_invalid_close = 5).
+    sc2 = c.lib.anws_conn_new(ctypes.byref(so))
+    badc = frame(8, b"x", mask=KEY)
+    check(c.conn_feed(sc2, badc) == len(badc), "invalid close direct feed")
+    evs = c.conn_events(sc2)
+    check(len(evs) == 1 and evs[0][0] == 7 and evs[0][2] == 5 and
+          c.lib.anws_conn_state(sc2) == 3,
+          "invalid close direct error event: %r" % (evs,))
+    c.lib.anws_conn_free(sc2)
+
+
+def test_stream_large_roundtrip(c):
+    # 150 KiB streamed in 3 KiB chunks crosses the in-place pending-buffer
+    # compaction threshold (64 KiB) without allocation churn or loss.
+    so = opts(0)
+    co = opts(1)
+    sender = c.lib.anws_conn_new(ctypes.byref(so))
+    receiver = c.lib.anws_conn_new(ctypes.byref(co))
+    payload = bytes((i * 29 + 7) & 0xff for i in range(150000))
+    comp = []
+    for wire in send_stream(c, sender, 2, [payload[i:i + 3000]
+                                          for i in range(0, len(payload), 3000)]):
+        if c.conn_feed(receiver, wire) != len(wire):
+            check(False, "stream large feed consumed")
+        for ev in c.conn_events(receiver):
+            if ev[0] == 7:
+                check(False, "stream large error %d" % ev[2])
+            if ev[0] == 2:
+                pass
+            if ev[0] == 3:
+                comp.append(ev[4])
+    check(comp == [payload], "stream large 150 KiB roundtrip")
+    c.lib.anws_conn_free(sender)
+    c.lib.anws_conn_free(receiver)
+
+
+def test_pmd_noctx_multi_message(c):
+    hq, hsr, hcl = pmd_handshake(c, noctx=True)
+    so = opts(0, deflate=True, noctx=True)
+    co = opts(1, deflate=True, noctx=True)
+    sc, cc = conn_pair(c, so, co, hsr, hcl)
+    msgs = [b"A" * 4096, b"B" * 4096, b"A" * 4096]
+    for m in msgs:
+        p = ctypes.c_char_p(m)
+        check(c.lib.anws_conn_send_text(cc, ctypes.cast(p, u8p), len(m)) == 0,
+              "pmd noctx send")
+        wire = c.conn_out(cc)
+        check(c.conn_feed(sc, wire) == len(wire), "pmd noctx feed")
+        evs = c.conn_events(sc)
+        got = [e[4] for e in evs if e[0] == 3]
+        check(got == [m] and not any(e[0] == 7 for e in evs),
+              "pmd noctx independent message decode")
+        p2 = ctypes.c_char_p(m)
+        check(c.lib.anws_conn_send_text(sc, ctypes.cast(p2, u8p), len(m)) == 0,
+              "pmd noctx echo send")
+        wire2 = c.conn_out(sc)
+        check(c.conn_feed(cc, wire2) == len(wire2), "pmd noctx echo feed")
+        evs2 = c.conn_events(cc)
+        got2 = [e[4] for e in evs2 if e[0] == 3]
+        check(got2 == [m] and not any(e[0] == 7 for e in evs2),
+              "pmd noctx independent echo decode")
+    c.lib.anws_conn_free(sc)
+    c.lib.anws_conn_free(cc)
+    for h in (hq, hsr, hcl):
+        c.lib.anws_hs_free(h)
+
+
 def main():
     if not os.path.exists(LIB):
         raise SystemExit("missing %s (run `make lib`)" % LIB)
@@ -305,6 +452,11 @@ def main():
     test_direct_multi_and_control(c)
     test_multi_offer_and_window8(c)
     test_mask_csprng_and_events(c)
+    test_direct_inline_reuse_and_tail(c)
+    test_direct_control_and_close(c)
+    test_direct_errors(c)
+    test_stream_large_roundtrip(c)
+    test_pmd_noctx_multi_message(c)
     print("conn_extra_test: %d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
 
