@@ -33,8 +33,9 @@ Commits; while pre-1.0, releases increment the minor version.
   hand-written hash or deflate implementation.
 - Test suites: AnLang `logic_test`, RFC/handshake/UTF-8 vectors (161 checks),
   ported Autobahn 1.x–10.x vectors (115 named cases, 160 assertions),
-  compression tests (12 checks), split-invariance (5187 split sessions plus a
-  matching `recv-bytes` sweep, 20 checks), fuzz properties (2930 streams, 9
+  compression tests (13 checks, including an external system/Python zlib
+  decode of default-level frames), split-invariance (5227 split sessions plus
+  a matching `recv-bytes` sweep, 20 checks), fuzz properties (2930 streams, 9
   checks) and a line-oriented test CLI.
 - Benchmark harnesses for uWebSockets `WebSocketProtocol.h` (C++), anwebsocket
   `--cpu native` and `--cpu baseline`, plus the alternating 3×15 driver and
@@ -42,24 +43,46 @@ Commits; while pre-1.0, releases increment the minor version.
 
 ### Changed
 
-- Masking/unmasking now uses primitive v4 `bytes.xor_pattern_unchecked` with
+- Masking/unmasking now uses `bytes.xor_pattern_unchecked` with
   alignment-aware splitting: `mask_buf_align` queries a buffer's base alignment
   once and the prepared paths (`mask_inplace_pat_gap0`,
   `mask_inplace_pat_gap16`, `mask_inplace_pat_aligned`, `mask_inplace_pat_fast`,
-  `mask_inplace_fast`) run an aligned AVX2 middle span with cache-line-safe
-  short edges. The safe `mask_inplace_pat`/`mask_inplace` APIs keep one
-  handle/range validation pass and fall back to the unaligned helper for other
-  offsets. Existing in-place APIs (`pat_handle_new`, `mask_pattern_set`,
-  `mask_copy_pat`) and legacy string APIs (`mask_copy`, `mask_copy_phase`,
-  `mask_copy_vec4`, `mask_copy_simd32`) remain compatible.
+  `mask_inplace_fast`) run an aligned AVX2 middle span. Short split edges use
+  8-byte `bytes.load/store_u64_le_unchecked` word XORs with a direct 16-byte
+  fast path (`mask_xor_short`), and `mask_pattern_set` uses a validated fast
+  path with unchecked store/view primitives. The safe
+  `mask_inplace_pat`/`mask_inplace` APIs keep one handle/range validation pass
+  and fall back to the unaligned helper for other offsets. Existing in-place
+  APIs (`pat_handle_new`, `mask_pattern_set`, `mask_copy_pat`) and legacy
+  string APIs (`mask_copy`, `mask_copy_phase`, `mask_copy_vec4`,
+  `mask_copy_simd32`) remain compatible.
 - The FFI bridge adds a small alignment query (`anws_align_gap`) over the
   documented bytes handle layout and switches deflate contexts to zlib
   `memLevel=4`; `inflate_into`/`decompress_message_buf` now inflate directly
   into the output handle in one bridge call, with a context-buffer fallback
   when capacity is too small.
+- The FFI bindings were migrated to the updated `.anlbind`/`.anlabi` format
+  (`ffi/anwebsocket.anlbind`, `ffi/x86_64-linux.anlabi`), and the Makefile,
+  build script and documentation were updated accordingly.
+- permessage-deflate's default level is now zlib level 3 (fast) in the AnLang
+  wrapper (`deflate_default_level`; negative levels map to 3, explicit 0–9
+  pass through; the bridge default clamp also uses 3). Level 3 cuts 4 KiB
+  compression time about 2.4x versus zlib's default level 6 with roughly
+  10–15% larger output on representative text/JSON; wire framing, the
+  `00 00 ff ff` tail, context takeover and no-context semantics are unchanged.
+  `decompress_message` now normally inflates directly into guessed-capacity
+  owned storage in one FFI call and uses the context-buffer fallback (reserve
+  plus one copy) only for unusually compressible output; `buf_set_str` uses
+  unchecked copies once the length is established.
 - Frame APIs gained caller-buffer spans: `parse_frame_bytes`,
   `write_frame_range_at`, `append_frame_range`/`append_frame_string`; masked
   client frame encoding now masks in place inside the output bytes buffer.
+  After existing bounds checks, `parse_frame`/`peek_frame_header` use unchecked
+  byte/32/64-bit string reads and `write_frame_range_at` uses unchecked
+  8-byte header stores and slice/copy primitives (`str.byte_at_unchecked`,
+  `str.load_u64_le_unchecked`, `str.load_u32_le_unchecked`,
+  `bytes.store_u64_le_unchecked`, `bytes.slice_to_string_unchecked`,
+  `bytes.copy_from_str_unchecked`).
 - Connections gained `ws_recv_bytes` (in-place unmask on a caller bytes handle
   with owned event payload strings), `ws_conn_append_frame` and in-place
   output-buffer masking; auto-fragmentation no longer concatenates strings
@@ -72,8 +95,10 @@ Commits; while pre-1.0, releases increment the minor version.
   `decompress_message_buf`) and no longer copies through `str.slice` in
   `compress_message`. `anws_inflate_to_buf` decodes directly into a pre-sized
   handle capacity and reports a fallback sentinel only when growth is needed.
-- `tests/logic_test.anl` adds aligned/edge mask-path coverage, bounds-error
-  checks and a deflate output-capacity fallback test.
+- `tests/logic_test.anl` adds aligned/edge mask-path coverage (including
+  short split edges 65–96 bytes and bounds-error checks), deflate default vs
+  explicit level mapping, a highly compressible `decompress_message` fallback
+  test and a deflate output-capacity fallback test.
 - `scripts/build_anl.sh` now keeps `-march=native` when adding `-O3`, so native
   and baseline builds actually use their documented CPU flags.
 - Benchmark driver adds `BENCH_CPU` core selection, `BENCH_INDEX` single

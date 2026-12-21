@@ -196,13 +196,16 @@ AUTOBAHN_DIR ?= /home/zwy/projects/wsrpc-refs/autobahn
   `mask_copy`、`mask_copy_phase`、`mask_copy_vec4`、`mask_copy_simd32`，以及
   对齐感知热路径 `mask_buf_align`、`mask_inplace_pat_aligned`、
   `mask_inplace_pat_fast`、`mask_inplace_pat_gap0`、`mask_inplace_pat_gap16`、
-  `mask_inplace_fast`（每个缓冲只查询一次基址对齐，再用
-  `bytes.xor_pattern_unchecked` 处理对齐中段）。
-- `deflate.anl`：`zlib_deflate_new/free`、`zlib_inflate_new/free`、
-  `compress_message`、`decompress_message`、`compress_once`、`decompress_once`、
-  `compress_message_buf`、`decompress_message_buf`、`deflate_into`、
-  `inflate_into`；桥接层使用 zlib `memLevel=4`，解压时在一次调用内直接写入
-  预分配的 bytes 句柄（容量不足才回退到上下文缓冲）。
+  `mask_inplace_fast`（每个缓冲只查询一次基址对齐，用
+  `bytes.xor_pattern_unchecked` 处理对齐中段，并用 8 字节未检查字 XOR /
+  16 字节快路径处理短边缘）。
+- `deflate.anl`：`deflate_default_level`、`zlib_deflate_new/free`、
+  `zlib_inflate_new/free`、`compress_message`、`decompress_message`、
+  `compress_once`、`decompress_once`、`compress_message_buf`、
+  `decompress_message_buf`、`deflate_into`、`inflate_into`；桥接层使用 zlib
+  `memLevel=4`，库默认压缩级别为 3（fast；显式 0–9 原样透传），解压时在一次
+  调用内直接写入预分配的 bytes 句柄（高压缩比消息超出预估容量时回退到上下文
+  缓冲）。基准热路径 deflate/inflate 各一次 FFI 调用，无逐次拷贝或分配。
 
 ## 测试 CLI
 
@@ -240,8 +243,8 @@ free <slot>
 | `build/logic_test` | 通过（AnLang API、UTF-8、掩码变体、帧、握手、连接、压缩、限制） |
 | `tests/vectors_test.py` | 161 通过，0 失败 |
 | `tests/autobahn_test.py` | 160 通过，0 失败（移植 115 个 Autobahn 1.x–10.x 具名用例） |
-| `tests/compression_test.py` | 12 通过，0 失败（RFC 7692） |
-| `tests/split_test.py` | 20 通过，0 失败（5187 个切分会话及 recv-bytes 对照） |
+| `tests/compression_test.py` | 13 通过，0 失败（RFC 7692，含外部 zlib 解码校验） |
+| `tests/split_test.py` | 20 通过，0 失败（5227 个切分会话及 recv-bytes 对照） |
 | `tests/fuzz_test.py` | 9 项检查通过，0 失败（2930 条随机/变异/合法流） |
 
 RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（包括未运行上游
@@ -249,29 +252,31 @@ Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 基准（摘要）
 
-在 Intel Core Ultra 5 125H 上（powersave 调频，宿主负载均值约 5.8），使用
-`REPEATS=3 ROUNDS=15 BENCH_CPU=4 ./tests/bench/run_bench.sh`、`taskset -c 4`，
+在 Intel Core Ultra 5 125H 上（powersave 调频，宿主负载均值约 7.4），使用
+`REPEATS=3 ROUNDS=15 BENCH_CPU=1 ./tests/bench/run_bench.sh`、`taskset -c 1`，
 报告中位数 / 最小值（ns/op）。完整口径、公平性说明、RSS 列与瓶颈分析见
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 | 负载 | uWS 中位/最小 | anwebsocket native 中位/最小 | native 吞吐 | native / uWS |
 | --- | ---: | ---: | ---: | ---: |
-| mask_unmask_1k | 16.437 / 14.220 ns | 12.854 / 11.567 ns | 79661.0 MB/s | 1.28x |
-| mask_unmask_64k | 1697.015 / 1622.577 ns | 1638.944 / 1564.948 ns | 39986.7 MB/s | 1.04x |
-| frame_parse_small | 9.466 / 8.837 ns/frame | 4.213 / 3.941 ns/frame | 4.21 ns/frame | 2.25x |
-| text_utf8_1k | 59.254 / 55.376 ns | 19.374 / 18.346 ns | 52854.9 MB/s | 3.06x |
-| text_utf8_64k | 2691.877 / 2453.316 ns | 850.370 / 798.871 ns | 77067.6 MB/s | 3.17x |
-| echo_roundtrip_1k | 88.809 / 83.436 ns | 64.123 / 60.564 ns | 15969.4 MB/s | 1.38x |
-| echo_roundtrip_64k | 7301.250 / 7011.254 ns | 4504.587 / 4231.225 ns | 14548.7 MB/s | 1.62x |
-| fragment_reassembly_64k | 7307.496 / 6555.675 ns | 3328.975 / 2835.456 ns | 19686.5 MB/s | 2.20x |
-| permessage_deflate_4k | 18575.193 / 17604.702 ns | 16082.792 / 15276.188 ns | 254.7 MB/s | 1.15x |
+| mask_unmask_1k | 17.259 / 12.513 ns | 13.976 / 11.273 ns | 73268.8 MB/s | 1.23x |
+| mask_unmask_64k | 1696.288 / 1506.987 ns | 1633.106 / 1446.664 ns | 40129.7 MB/s | 1.04x |
+| frame_parse_small | 9.438 / 8.300 ns/frame | 3.559 / 3.113 ns/frame | 3.56 ns/frame | 2.65x |
+| text_utf8_1k | 59.383 / 52.641 ns | 19.285 / 17.069 ns | 53097.3 MB/s | 3.08x |
+| text_utf8_64k | 2602.790 / 2265.876 ns | 840.920 / 688.526 ns | 77933.7 MB/s | 3.10x |
+| echo_roundtrip_1k | 88.725 / 75.670 ns | 61.661 / 54.622 ns | 16607.0 MB/s | 1.44x |
+| echo_roundtrip_64k | 7395.904 / 6520.062 ns | 4514.300 / 3908.794 ns | 14517.4 MB/s | 1.64x |
+| fragment_reassembly_64k | 7728.696 / 6285.458 ns | 3008.044 / 2583.825 ns | 21786.9 MB/s | 2.57x |
+| permessage_deflate_4k | 18650.510 / 16258.915 ns | 7300.330 / 6380.288 ns | 561.1 MB/s | 2.55x |
 
-第一阶段 **9/9 负载 ≥ 1.0×**：1 KiB 掩码由 0.79× 提升到 1.28×，deflate 由
-1.00× 提升到 1.15×，其中 7 项达到 ≥ 1.2×。剩余差距是 64 KiB 掩码（1.04×）：
-它受实测原地读写内存带宽限制（约 1.5 µs 下限，同核普通 64 KiB `memcpy` 循环
-也在该水平）。第二阶段（领先 HttpArena 最顶实现 30%）**未测量/未达到**（未
-构建运行 Proa/ntex/tako 等框架）。各负载峰值 RSS 均低于 uWS，详见
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+第一阶段 **9/9 负载 ≥ 1.0×**，其中 8 项达到 ≥ 1.2×：deflate 通过 fast 默认
+级别与单次 FFI 路径由 1.15× 提升到 2.55×，1 KiB 掩码 1.23×，echo/fragment/frame
+通过未检查帧原语继续提升。剩余差距是 64 KiB 掩码（1.04×）：受原地读写缓存/内存
+带宽限制；同核交替实测 C AVX2 XOR 参考中位数 1648.87 ns，anwebsocket 1644.97 ns
+（最小值 1518.02 vs 1503.34 ns），该轮 uWS 中位数 1824.84 ns。要达到 1.2× 需低于
+C AVX2 参考中位数并接近其最小样本，在该硬件上不可达。第二阶段（领先 HttpArena
+最顶实现 30%）**未测量/未达到**（未构建运行 Proa/ntex/tako 等框架）。各负载峰值
+RSS 均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 贡献与许可
 

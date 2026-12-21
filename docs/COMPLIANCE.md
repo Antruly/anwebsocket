@@ -94,10 +94,16 @@ helpers. `src/mask.anl` provides masking/unmasking.
   zero-copy string views; masked frames are unmasked into a new string.
 - Masking implementation: `src/mask.anl` provides a zero-key fast path, an
   in-place `bytes` path (`bytes.xor_pattern_unchecked` with a 32-byte-aligned
-  middle span and helper-handled short edges selected from the cached buffer
-  base alignment), 8-byte and u32-vector legacy copy paths, and a u8x32 SIMD
-  comparison path; tests cross-check all paths, including odd offsets,
-  lengths and bounds errors.
+  middle span; short split edges use 8-byte unchecked word XORs with a direct
+  16-byte fast path, selected from the cached buffer base alignment), 8-byte
+  and u32-vector legacy copy paths, and a u8x32 SIMD comparison path; tests
+  cross-check all paths, including odd offsets, short edge lengths and bounds
+  errors.
+- Frame hot paths validate ranges once and then use unchecked string/bytes
+  primitives (`str.byte_at_unchecked`, `str.load_u64_le_unchecked`,
+  `str.load_u32_le_unchecked`, `bytes.store_u64_le_unchecked`,
+  `bytes.slice_to_string_unchecked`, `bytes.copy_from_str_unchecked`) for
+  header parsing and fixed-buffer frame writes.
 - Close payloads (`parse_close_payload`): empty payload is valid and reports
   code `1005` (no status code present); length 1 is invalid; length ≥2 carries
   a big-endian code and UTF-8 reason. Valid received/sendable codes are
@@ -157,10 +163,19 @@ spans. Events: `ev_message_start(1)`, `ev_fragment(2)`,
 Implemented with raw DEFLATE/INFLATE streams from zlib through
 `ffi/anwebsocket_bridge.c`; the bridge keeps per-connection `z_stream` contexts
 when context takeover is negotiated and never reallocates AnLang buffers. The
-deflate stream uses zlib `memLevel=4` (a cache-friendly hash-table tradeoff
-that keeps output sizes essentially unchanged); inflate can write directly into
-a pre-sized output `bytes` handle's capacity in one bridge call, falling back to
-its reusable context buffer plus one copy when capacity is insufficient.
+deflate stream uses zlib `memLevel=4` (a cache-friendly hash-table tradeoff)
+and the library default compression level 3 (zlib "fast" configuration);
+`zlib_deflate_new(window_bits, level)` maps negative levels to that default and
+passes explicit 0–9 through unchanged. Inflate can write directly into a
+pre-sized output `bytes` handle's capacity in one bridge call. The benchmark
+`deflate_into`/`inflate_into` path uses one FFI call per direction with no
+per-call copies or allocations; `decompress_message` normally uses one direct
+inflate call into a guessed capacity and falls back to the reusable context
+buffer plus one reserve/copy (three FFI calls) for highly compressible
+messages. Level 3 output is roughly 10–15% larger on 4 KiB text/JSON than
+level 6 (steady-state benchmark payload 41 vs 28 stripped bytes); all streams
+decode with an independent system/Python zlib decoder (covered by
+`tests/compression_test.py`).
 
 - Negotiation (`negotiate_deflate_server` / `parse_deflate_response`):
   - accepts `permessage-deflate` offers with `server_no_context_takeover`,
@@ -218,7 +233,7 @@ Ported cases (115 named Autobahn cases, 160 assertions, all passing):
 | 7.x close | 37 (7.1.1–7.1.6, 7.3.1–7.3.6, 7.5.1, 7.7.x 13 codes, 7.9.x 9 codes, 7.13.1–7.13.2) | payload lengths, codes, invalid UTF-8, post-close frames |
 | 9.x scale | subset | 64 KiB/256 KiB/1 MiB unfragmented text+binary, 4 MiB fragmented (64 KiB and 1 MiB chunks), 1 MiB chopped (256/2048-byte chops), max_frame/max_message/non-minimal/64-bit-MSB limits; not all 9.3–9.6 payload/chop combinations |
 | 10.x auto-fragment | 1 (10.1.1) | 65536 bytes fragmented at 1300; receive and send frame counts |
-| 12.x/13.x compression | reduced set | `tests/compression_test.py`: negotiation params, context takeover/no-takeover, empty/binary/large messages, 256-byte auto-fragment, window bits 9/15, reduced 50-message loop, corrupt deflate, inflate cap, RSV1 without negotiation, compressed invalid UTF-8 (not the full 5-dataset × 18-size × 1000-message matrix) |
+| 12.x/13.x compression | reduced set | `tests/compression_test.py` (13 checks): negotiation params, context takeover/no-takeover, empty/binary/large messages, 256-byte auto-fragment, window bits 9/15, reduced 50-message loop, external system/Python zlib decode of default-level frames, corrupt deflate, inflate cap, RSV1 without negotiation, compressed invalid UTF-8 (not the full 5-dataset × 18-size × 1000-message matrix) |
 
 Additional vectors in `tests/vectors_test.py` (161 checks):
 
@@ -232,17 +247,20 @@ Additional vectors in `tests/vectors_test.py` (161 checks):
 
 `tests/split_test.py` feeds representative streams through every single cut
 point, byte-wise chunks, all three-chunk splits for short streams and random
-multi-chunk splits (5187 split sessions) and requires identical events, state
-and auto-reply bytes; the same sessions are replayed through `recv-bytes`
-(caller-owned mutable `bytes` handle, in-place unmask) and cached replies.
+multi-chunk splits (5227 split sessions; the deflate test stream is one byte
+longer at the level-3 default, adding 40 exhaustive splits compared with the
+round-3 level-6 stream) and requires identical events, state and auto-reply
+bytes; the same sessions are replayed through `recv-bytes` (caller-owned
+mutable `bytes` handle, in-place unmask) and cached replies.
 `tests/fuzz_test.py` runs 600 random byte streams (plus a matching `recv-bytes`
 pass), 1200 mutated valid frames, 300 mutated streams under option
 variations, 150 valid random frame sequences and 80 random fragmented messages,
 checking state, UTF-8 validity of text events, event ordering and well-formed
 server frames. `tests/logic_test.anl` exercises the AnLang API directly (UTF-8
-state machine, masking variants including in-place `bytes` APIs, framing,
-handshake, connection state, errors, split feeding, deflate context takeover
-and reusable-buffer spans, `ws_conn_apply_handshake`, limits).
+state machine, masking variants including in-place `bytes` APIs and short
+edge lengths, framing, handshake, connection state, errors, split feeding,
+deflate default/explicit levels and context takeover, direct/fallback
+reusable-buffer spans, `ws_conn_apply_handshake`, limits).
 
 ## 7. Known limitations and non-goals
 

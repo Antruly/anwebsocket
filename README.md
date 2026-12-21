@@ -211,13 +211,18 @@ These modules are usable directly:
   `mask_copy`, `mask_copy_phase`, `mask_copy_vec4`, `mask_copy_simd32`;
   alignment-aware hot paths `mask_buf_align`, `mask_inplace_pat_aligned`,
   `mask_inplace_pat_fast`, `mask_inplace_pat_gap0`, `mask_inplace_pat_gap16`
-  and `mask_inplace_fast` (query a buffer's base alignment once, then XOR an
-  aligned middle with `bytes.xor_pattern_unchecked`).
-- `deflate.anl`: `zlib_deflate_new/free`, `zlib_inflate_new/free`,
-  `compress_message`, `decompress_message`, `compress_once`, `decompress_once`,
-  `compress_message_buf`, `decompress_message_buf`, `deflate_into`,
-  `inflate_into`; the bridge uses zlib `memLevel=4` and inflates directly into
-  a pre-sized output handle in one call (falling back to its context buffer).
+  and `mask_inplace_fast` (query a buffer's base alignment once, XOR an
+  aligned middle with `bytes.xor_pattern_unchecked`, and handle short split
+  edges with 8-byte unchecked word XORs / a 16-byte fast path).
+- `deflate.anl`: `deflate_default_level`, `zlib_deflate_new/free`,
+  `zlib_inflate_new/free`, `compress_message`, `decompress_message`,
+  `compress_once`, `decompress_once`, `compress_message_buf`,
+  `decompress_message_buf`, `deflate_into`, `inflate_into`; the bridge uses
+  zlib `memLevel=4` with library default level 3 (fast; explicit levels 0–9
+  pass through), and inflates directly into a pre-sized output handle in one
+  call (falling back to its context buffer for highly compressible messages).
+  The benchmark hot path uses one FFI call each for deflate and inflate with
+  no per-call copies or allocations.
 
 ## Test CLI
 
@@ -256,8 +261,8 @@ Latest local run (`make build` and the Python suites):
 | `build/logic_test` | ok (AnLang API, UTF-8, mask variants, frame, handshake, conn, deflate, limits) |
 | `tests/vectors_test.py` | 161 passed, 0 failed |
 | `tests/autobahn_test.py` | 160 passed, 0 failed (115 named Autobahn 1.x–10.x cases ported) |
-| `tests/compression_test.py` | 12 passed, 0 failed (RFC 7692) |
-| `tests/split_test.py` | 20 passed, 0 failed (5187 split sessions plus recv-bytes sweep) |
+| `tests/compression_test.py` | 13 passed, 0 failed (RFC 7692, external zlib decode) |
+| `tests/split_test.py` | 20 passed, 0 failed (5227 split sessions plus recv-bytes sweep) |
 | `tests/fuzz_test.py` | 9 checks passed, 0 failed (2930 random/mutated/valid streams) |
 
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for RFC clause mapping, Autobahn
@@ -266,33 +271,37 @@ upstream Autobahn runner not being executed here).
 
 ## Benchmarks (summary)
 
-Measured with `REPEATS=3 ROUNDS=15 BENCH_CPU=4 ./tests/bench/run_bench.sh`
-on an Intel Core Ultra 5 125H (powersave governor, host load average ~5.8),
-`taskset -c 4`, median / min ns per operation. Full methodology, fairness
+Measured with `REPEATS=3 ROUNDS=15 BENCH_CPU=1 ./tests/bench/run_bench.sh`
+on an Intel Core Ultra 5 125H (powersave governor, host load average ~7.4),
+`taskset -c 1`, median / min ns per operation. Full methodology, fairness
 notes, RSS columns and bottleneck analysis are in
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 | Workload | uWS median/min | anwebsocket native median/min | native throughput | native / uWS |
 | --- | ---: | ---: | ---: | ---: |
-| mask_unmask_1k | 16.437 / 14.220 ns | 12.854 / 11.567 ns | 79661.0 MB/s | 1.28x |
-| mask_unmask_64k | 1697.015 / 1622.577 ns | 1638.944 / 1564.948 ns | 39986.7 MB/s | 1.04x |
-| frame_parse_small | 9.466 / 8.837 ns/frame | 4.213 / 3.941 ns/frame | 4.21 ns/frame | 2.25x |
-| text_utf8_1k | 59.254 / 55.376 ns | 19.374 / 18.346 ns | 52854.9 MB/s | 3.06x |
-| text_utf8_64k | 2691.877 / 2453.316 ns | 850.370 / 798.871 ns | 77067.6 MB/s | 3.17x |
-| echo_roundtrip_1k | 88.809 / 83.436 ns | 64.123 / 60.564 ns | 15969.4 MB/s | 1.38x |
-| echo_roundtrip_64k | 7301.250 / 7011.254 ns | 4504.587 / 4231.225 ns | 14548.7 MB/s | 1.62x |
-| fragment_reassembly_64k | 7307.496 / 6555.675 ns | 3328.975 / 2835.456 ns | 19686.5 MB/s | 2.20x |
-| permessage_deflate_4k | 18575.193 / 17604.702 ns | 16082.792 / 15276.188 ns | 254.7 MB/s | 1.15x |
+| mask_unmask_1k | 17.259 / 12.513 ns | 13.976 / 11.273 ns | 73268.8 MB/s | 1.23x |
+| mask_unmask_64k | 1696.288 / 1506.987 ns | 1633.106 / 1446.664 ns | 40129.7 MB/s | 1.04x |
+| frame_parse_small | 9.438 / 8.300 ns/frame | 3.559 / 3.113 ns/frame | 3.56 ns/frame | 2.65x |
+| text_utf8_1k | 59.383 / 52.641 ns | 19.285 / 17.069 ns | 53097.3 MB/s | 3.08x |
+| text_utf8_64k | 2602.790 / 2265.876 ns | 840.920 / 688.526 ns | 77933.7 MB/s | 3.10x |
+| echo_roundtrip_1k | 88.725 / 75.670 ns | 61.661 / 54.622 ns | 16607.0 MB/s | 1.44x |
+| echo_roundtrip_64k | 7395.904 / 6520.062 ns | 4514.300 / 3908.794 ns | 14517.4 MB/s | 1.64x |
+| fragment_reassembly_64k | 7728.696 / 6285.458 ns | 3008.044 / 2583.825 ns | 21786.9 MB/s | 2.57x |
+| permessage_deflate_4k | 18650.510 / 16258.915 ns | 7300.330 / 6380.288 ns | 561.1 MB/s | 2.55x |
 
-Stage 1 is **9/9 workloads >= 1.0x**: 1 KiB masking improved from 0.79x to
-1.28x, deflate from 1.00x to 1.15x, and seven workloads are at >= 1.2x. The
-remaining target gap is 64 KiB masking (1.04x), which is limited by the measured
-in-place read+write memory bandwidth (~1.5 µs floor, also the time of a plain
-64 KiB `memcpy` loop on the same core). Stage 2 (30% beyond the top HttpArena
-frameworks) was **not measured/achieved**; no leaderboard frameworks were run.
-Peak RSS is lower for anwebsocket on every workload (see
-`docs/BENCHMARKS.md`). Remaining gaps and missing primitives are documented in
-[docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+Stage 1 is **9/9 workloads >= 1.0x** and eight of nine are >= 1.2x: deflate
+improved from 1.15x to 2.55x with the fast default level and single-call
+bridge paths, 1 KiB masking is 1.23x, and echo/fragment/frame improved with
+unchecked frame primitives. The remaining target gap is 64 KiB masking
+(1.04x): it is limited by in-place read+write cache/memory bandwidth; a
+same-core alternating C AVX2 XOR reference measured 1648.87 ns median vs
+anwebsocket's 1644.97 ns (1518.02 vs 1503.34 ns min), while uWS was 1824.84 ns
+median in that floor run. Reaching 1.2x would require going below the C AVX2
+reference median and essentially to its minimum sample on this hardware.
+Stage 2 (30% beyond the top HttpArena frameworks) was **not
+measured/achieved**; no leaderboard frameworks were run. Peak RSS is lower for
+anwebsocket on every workload (see `docs/BENCHMARKS.md`). Remaining gaps and
+missing primitives are documented in [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ## Contributing and licence
 
