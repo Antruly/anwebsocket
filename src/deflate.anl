@@ -41,6 +41,20 @@
     (effects alloc)
     (return (unsafe (call.extern anwebsocket inflate_new (cast wrap i64 window_bits)))))
 
+  (fn zlib_deflate_reset
+    (params (ctx i64))
+    (ret bool)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket deflate_reset ctx)))
+    (return (eq r (const i64 1))))
+
+  (fn zlib_inflate_reset
+    (params (ctx i64))
+    (ret bool)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket inflate_reset ctx)))
+    (return (eq r (const i64 1))))
+
   (fn zlib_inflate_free
     (params (ctx i64))
     (ret unit)
@@ -284,4 +298,42 @@
     (let cp (unsafe (call.extern anwebsocket inflate_copy ctx out_h)))
     (if (lt cp (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
     (return out_n))
+
+  ;; Raw-span helpers for the connection fast path: an input handle can be a
+  ;; stack view mirroring the documented {data,len,cap} bytes handle header
+  ;; (read-only, never retained) and output goes directly into caller memory
+  ;; within `cap` without growing any AnLang-owned buffer.
+  (type struct zspan
+    (repr c)
+    (field data u64)
+    (field len u64)
+    (field cap u64))
+
+  (fn inflate_stream_to_span
+    (params (ctx i64) (in_h i64) (dst_addr u64) (cap u64) (max_out u64)
+            (final bool))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (let ob (make zspan (field data dst_addr) (field len (const u64 0))
+                        (field cap cap)))
+    (let oh (cast wrap i64 (ptr.to_u64 (addr ob))))
+    (return (unsafe (call.extern anwebsocket inflate_stream ctx in_h oh
+                      (cast wrap i64 max_out) (if final (const i64 1) (const i64 0))))))
+
+  (fn inflate_stored_len_i64
+    (params (ctx i64))
+    (ret i64)
+    (effects alloc)
+    (return (unsafe (call.extern anwebsocket inflate_stored_len ctx))))
+
+  (fn inflate_copy_to_span
+    (params (ctx i64) (dst_addr u64) (cap u64))
+    (ret i64)
+    (effects alloc)
+    (safety unsafe)
+    (let ob (make zspan (field data dst_addr) (field len (const u64 0))
+                        (field cap cap)))
+    (let oh (cast wrap i64 (ptr.to_u64 (addr ob))))
+    (return (unsafe (call.extern anwebsocket inflate_copy ctx oh))))
 )

@@ -36,6 +36,12 @@
       (ret c-int64)
       (effects alloc)
       (unwind none))
+    (fn deflate_reset
+      (symbol "anws_deflate_reset")
+      (params (ctx c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
     (fn inflate_new
       (symbol "anws_inflate_new")
       (params (window_bits c-int64))
@@ -57,6 +63,12 @@
     (fn inflate_to_buf
       (symbol "anws_inflate_to_buf")
       (params (ctx c-int64) (in_h c-int64) (out_h c-int64) (max_out c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn inflate_reset
+      (symbol "anws_inflate_reset")
+      (params (ctx c-int64))
       (ret c-int64)
       (effects alloc)
       (unwind none))

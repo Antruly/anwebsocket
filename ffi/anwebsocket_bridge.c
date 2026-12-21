@@ -141,6 +141,12 @@ int64_t anws_deflate_msg(int64_t ctx, int64_t in_h, int64_t out_h) {
   return produced;
 }
 
+int64_t anws_deflate_reset(int64_t ctx) {
+  AnwsZDeflate *c = (AnwsZDeflate *)(uintptr_t)ctx;
+  if (!c || !c->ok) return 0;
+  return deflateReset(&c->zs) == Z_OK ? 1 : 0;
+}
+
 int64_t anws_deflate_free(int64_t ctx) {
   AnwsZDeflate *c = (AnwsZDeflate *)(uintptr_t)ctx;
   if (!c) return 0;
@@ -300,6 +306,12 @@ int64_t anws_inflate_to_buf(int64_t ctx, int64_t in_h, int64_t out_h,
     }
   }
   return anws_inflate_continue(c);
+}
+
+int64_t anws_inflate_reset(int64_t ctx) {
+  AnwsZInflate *c = (AnwsZInflate *)(uintptr_t)ctx;
+  if (!c || !c->ok) return 0;
+  return inflateReset(&c->zs) == Z_OK ? 1 : 0;
 }
 
 int64_t anws_inflate_stored_len(int64_t ctx) {
