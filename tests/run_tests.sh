@@ -8,6 +8,9 @@ python3 tests/autobahn_test.py
 python3 tests/compression_test.py
 python3 tests/split_test.py
 python3 tests/fuzz_test.py
+make capi-test
+make conn-extra-test
+make e2e-transport-test
 if [ -x build/bench_uws ] && [ -x build/bench_anwebsocket ]; then
   echo "bench binaries present; run make bench for 3x15 alternating timings"
 else

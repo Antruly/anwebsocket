@@ -20,7 +20,8 @@ BUILD_ANL := ./scripts/build_anl.sh
 BUILD_LIB := ./scripts/build_lib.sh
 
 .PHONY: all build build-baseline build-bench build-cg build-lib check fmt test logic-test vectors-test \
-        autobahn autobahn-matrix compression-test split-test fuzz-test bench lib capi-smoke capi-test bench-capi clean
+        autobahn autobahn-matrix compression-test split-test fuzz-test bench lib capi-smoke capi-test bench-capi clean \
+        conn-extra-test e2e-transport-test
 
 all: build
 
@@ -88,6 +89,12 @@ $(BUILD)/libanwebsocket.so: src/capi.anl include/anwebsocket.h $(wildcard src/*.
 
 capi-smoke: lib build
 	python3 tests/capi_smoke.py
+
+conn-extra-test: lib prepare
+	python3 tests/conn_extra_test.py
+
+e2e-transport-test: lib prepare
+	python3 tests/e2e_transport.py
 
 capi-test: capi-smoke
 	@if command -v $(CC) >/dev/null 2>&1; then \
