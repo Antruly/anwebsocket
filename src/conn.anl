@@ -83,6 +83,7 @@
   (fn s_paused (params) (ret u64) (effects) (return (const u64 64)))
   (fn s_inbuf (params) (ret u64) (effects) (return (const u64 65)))
   (fn s_scratch (params) (ret u64) (effects) (return (const u64 67)))
+  (fn s_pend_buf (params) (ret u64) (effects) (return (const u64 69)))
   (fn s_size (params) (ret u64) (effects) (return (const u64 72)))
   (fn ev_rec (params) (ret u64) (effects) (return (const u64 8)))
 
@@ -339,6 +340,7 @@
     (call ssi h (call s_msg_ictx) (const i64 0))
     (call ssi h (call s_inbuf) (bytes.new (const u64 4096)))
     (call ssi h (call s_scratch) (bytes.new (const u64 4096)))
+    (call ssi h (call s_pend_buf) (bytes.new (const u64 256)))
     (return h))
 
   ;; Apply negotiated permessage-deflate parameters directly (C ABI path).
@@ -1455,6 +1457,56 @@
                 (do))))))))
     (return pos))
 
+  (fn pend_clear
+    (params (h i64))
+    (ret unit)
+    (effects alloc)
+    (let pb (call sgi h (call s_pend_buf)))
+    (if (gt pb (const i64 0)) (do
+      (let tr (bytes.truncate pb (const u64 0))))
+      (do))
+    (return (const unit)))
+
+  (fn pend_trim
+    (params (h i64) (pos u64) (total u64))
+    (ret unit)
+    (effects alloc)
+    (let pb (call sgi h (call s_pend_buf)))
+    (if (gt pb (const i64 0)) (do
+      (if (and (lt pos total) (gt pos (const u64 0))) (do
+        (let rem (sub total pos))
+        (let mv (bytes.copy_within pb (const u64 0) pos rem))
+        (let tr (bytes.truncate pb rem)))
+        (do
+          (if (not (lt pos total)) (do
+            (let tr2 (bytes.truncate pb (const u64 0))))
+            (do)))))
+      (do))
+    (return (const unit)))
+
+  (fn pend_save_string
+    (params (h i64) (s string) (off u64) (n u64))
+    (ret unit)
+    (effects alloc)
+    (let pb (call sgi h (call s_pend_buf)))
+    (if (and (gt pb (const i64 0)) (gt n (const u64 0))) (do
+      (let tr (bytes.truncate pb (const u64 0)))
+      (let ap (bytes.append_range pb s off (add off n))))
+      (do))
+    (return (const unit)))
+
+  (fn pend_save_bytes
+    (params (h i64) (bh i64) (off u64) (n u64))
+    (ret unit)
+    (effects alloc)
+    (let pb (call sgi h (call s_pend_buf)))
+    (if (and (gt pb (const i64 0)) (gt n (const u64 0))) (do
+      (let view (bytes.as_string bh off n))
+      (let tr (bytes.truncate pb (const u64 0)))
+      (let ap (bytes.append_str pb view)))
+      (do))
+    (return (const unit)))
+
   ;; ------------------------------------------------------------------
   ;; Public receive pump
   ;; ------------------------------------------------------------------
@@ -1473,15 +1525,15 @@
     (let avail (sub n start))
     (let take (if (gt len avail) avail len))
     (let chunk (if (and (eq start (const u64 0)) (eq take n)) buf (str.slice buf start take)))
-    (let pid (call sgi h (call s_pend)))
+    (let pb (call sgi h (call s_pend_buf)))
+    (let used_pb (const bool false))
     (let data chunk)
-    (if (ne pid (const i64 0)) (do
-      (let prev (str.pinned pid))
-      (str.unpin pid)
-      (call ssi h (call s_pend) (const i64 0))
-      (if (gt (str.len prev) (const u64 0)) (do
-        (set data (str.concat prev chunk)))
-        (do)))
+    (if (and (gt pb (const i64 0)) (gt (bytes.len pb) (const u64 0))) (do
+      (if (gt (str.len chunk) (const u64 0)) (do
+        (let oka (bytes.append_str pb chunk)))
+        (do))
+      (set data (bytes.as_string pb (const u64 0) (bytes.len pb)))
+      (set used_pb (const bool true)))
       (do))
     (let total (str.len data))
     (let pos (const u64 0))
@@ -1525,10 +1577,14 @@
                 (do)))))))
     )
     (let nst2 (call ws_conn_state h))
-    (if (and (lt pos total) (or (eq nst2 (call st_open)) (eq nst2 (call st_close_sent)))) (do
-      (let tailstr (str.slice data pos (sub total pos)))
-      (call ssi h (call s_pend) (call pin_str tailstr)))
-      (do))
+    (let keep_tail (and (lt pos total)
+      (or (eq nst2 (call st_open)) (eq nst2 (call st_close_sent)))))
+    (if (and used_pb keep_tail) (do
+      (call pend_trim h pos total))
+      (do
+        (if keep_tail (do
+          (call pend_save_string h data pos (sub total pos)))
+          (do (call pend_clear h)))))
     (return take))
 
   ;; Receive pump for a caller-owned mutable bytes handle.  Complete frame
@@ -1549,42 +1605,31 @@
     (if (gt start n) (do (set start n)) (do))
     (let avail (sub n start))
     (let take (if (gt len avail) avail len))
-    (let pid (call sgi h (call s_pend)))
+    (let pb (call sgi h (call s_pend_buf)))
+    (let used_pb (const bool false))
     (let pos (const u64 0))
     (let total take)
-    (if (ne pid (const i64 0)) (do
-      (let prev (str.pinned pid))
-      (str.unpin pid)
-      (call ssi h (call s_pend) (const i64 0))
-      (let plen (str.len prev))
-      (let tmp_h (bytes.new (add (add plen take) (const u64 8))))
-      (if (gt plen (const u64 0)) (do
-        (let oka (bytes.append_str tmp_h prev)))
-        (do))
+    (if (and (gt pb (const i64 0)) (gt (bytes.len pb) (const u64 0))) (do
       (if (gt take (const u64 0)) (do
         (let view (bytes.as_string buf_h start take))
-        (let okb (bytes.append_str tmp_h view)))
+        (let okva (bytes.append_str pb view)))
         (do))
-      (let total2 (bytes.len tmp_h))
-      (set total total2)
-      (let pos2 (call recv_bytes_core h tmp_h (const u64 0) total2))
-      (set pos pos2)
-      (let nst (call ws_conn_state h))
-      (if (and (lt pos total2) (or (eq nst (call st_open)) (eq nst (call st_close_sent)))) (do
-        (let tail (bytes.slice_to_string tmp_h pos (sub total2 pos)))
-        (call ssi h (call s_pend) (call pin_str tail)))
-        (do))
-      (bytes.free tmp_h))
+      (set used_pb (const bool true))
+      (set total (bytes.len pb))
+      (set pos (call recv_bytes_core h pb (const u64 0) total)))
       (do
         (let total3 (add start take))
         (set total total3)
-        (let pos3 (call recv_bytes_core h buf_h start total3))
-        (set pos pos3)
-        (let nst2 (call ws_conn_state h))
-        (if (and (lt pos total3) (or (eq nst2 (call st_open)) (eq nst2 (call st_close_sent)))) (do
-          (let tail2 (bytes.slice_to_string buf_h pos (sub total3 pos)))
-          (call ssi h (call s_pend) (call pin_str tail2)))
-          (do))))
+        (set pos (call recv_bytes_core h buf_h start total3))))
+    (let nst2 (call ws_conn_state h))
+    (let keep_tail (and (lt pos total)
+      (or (eq nst2 (call st_open)) (eq nst2 (call st_close_sent)))))
+    (if (and used_pb keep_tail) (do
+      (call pend_trim h pos total))
+      (do
+        (if keep_tail (do
+          (call pend_save_bytes h buf_h pos (sub total pos)))
+          (do (call pend_clear h)))))
     (return take))
 
   (fn ws_conn_free
@@ -1615,6 +1660,8 @@
     (if (gt ib (const i64 0)) (do (bytes.free ib)) (do))
     (let sb (call sgi h (call s_scratch)))
     (if (gt sb (const i64 0)) (do (bytes.free sb)) (do))
+    (let pb (call sgi h (call s_pend_buf)))
+    (if (gt pb (const i64 0)) (do (bytes.free pb)) (do))
     (let ph (call sgi h (call s_pat)))
     (if (ne ph (const i64 0)) (do (bytes.free ph)) (do))
     (vec.free_u32 h)
