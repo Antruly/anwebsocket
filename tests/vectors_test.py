@@ -149,8 +149,26 @@ def test_deflate_negotiation():
     check(r["ok"] == "true" and r["deflate"] == "true", "deflate accepted")
     ext = unhex(r["ext"]).decode()
     check(ext.startswith("permessage-deflate"), "ext name")
-    check("server_no_context_takeover" in ext and "client_no_context_takeover" in ext, "no-context params")
+    # RFC 7692 7.1.1.1: a server must not return client_no_context_takeover
+    # unless the client offered it; server_no_context_takeover may be returned
+    # unilaterally by the server.
+    check("server_no_context_takeover" in ext and
+          "client_no_context_takeover" not in ext,
+          "no-context params: " + ext)
     check("client_max_window_bits=15" in ext, "client_max_window_bits echoed")
+    r = hs_server(req_bytes(extra=[
+        "Sec-WebSocket-Extensions: permessage-deflate; client_no_context_takeover; "
+        "client_max_window_bits"]), deflate=1, noctx=0)
+    ext2 = unhex(r["ext"]).decode()
+    check(r["deflate"] == "true" and "client_no_context_takeover" in ext2 and
+          "server_no_context_takeover" not in ext2,
+          "offered client_no_context_takeover echoed: " + ext2)
+    # Window bits 8 is rejected by negotiation (zlib raw streams require 9..15).
+    r = hs_server(req_bytes(extra=[
+        "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=8"]),
+        deflate=1)
+    check(r["ok"] == "true" and r["deflate"] == "false",
+          "window bits 8 offer rejected")
     # disabled server ignores offer
     r = hs_server(base, deflate=0)
     check(r["deflate"] == "false" and r["ext"] == "", "deflate disabled")
@@ -168,6 +186,20 @@ def test_deflate_negotiation():
     raw = req_bytes(extra=["Sec-WebSocket-Extensions: unknown-ext, permessage-deflate"])
     r = hs_server(raw, deflate=1)
     check(r["deflate"] == "true", "second offer selected")
+    # multiple pmd offers: skip malformed/unsatisfiable, pick first valid
+    raw = req_bytes(extra=[
+        "Sec-WebSocket-Extensions: permessage-deflate; server_max_window_bits=99, "
+        "permessage-deflate; server_max_window_bits=10, "
+        "permessage-deflate; server_max_window_bits=15"])
+    r = hs_server(raw, deflate=1, noctx=0, swb=15)
+    extm = unhex(r["ext"]).decode()
+    check(r["deflate"] == "true" and "server_max_window_bits=10" in extm,
+          "multiple pmd offers pick first valid: " + extm)
+    # server subprotocol preference list picks first offered preference
+    raw = req_bytes(extra=["Sec-WebSocket-Protocol: chat, superchat, other"])
+    r = hs_server(raw, subproto=hx("missing, superchat, chat"))
+    check(r["ok"] == "true" and unhex(r["proto"]) == b"superchat",
+          "subprotocol preference order")
     # no offer header
     r = hs_server(req_bytes(), deflate=1)
     check(r["ok"] == "true" and r["deflate"] == "false", "no offer -> no extension")

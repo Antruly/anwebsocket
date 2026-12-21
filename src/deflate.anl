@@ -250,4 +250,38 @@
     (let d (get r data))
     (drop r)
     (return (make inflate_result (field ok ok) (field data d))))
+
+
+  ;; Streaming raw DEFLATE one chunk into a reusable output bytes handle.
+  ;; flush_final=false uses Z_NO_FLUSH; true uses Z_SYNC_FLUSH (output ends
+  ;; with 00 00 ff ff, stripped by the caller for final message frames).
+  ;; Returns output length or U64_MAX on bridge error.
+  (fn deflate_stream_into
+    (params (ctx i64) (in_h i64) (out_h i64) (flush_final bool))
+    (ret u64)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket deflate_stream ctx in_h out_h
+                      (if flush_final (const i64 1) (const i64 0)))))
+    (if (lt r (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (return (cast wrap u64 r)))
+
+  ;; Streaming raw INFLATE one fragment into `out_h`, appending the RFC 7692
+  ;; tail only on the final fragment.  `max_out` bounds decompressed output for
+  ;; this call (callers pass the remaining message budget).  Returns the new
+  ;; decompressed chunk length in out_h or U64_MAX on error.
+  (fn inflate_stream_into
+    (params (ctx i64) (in_h i64) (out_h i64) (max_out u64) (final bool))
+    (ret u64)
+    (effects alloc)
+    (let r (unsafe (call.extern anwebsocket inflate_stream ctx in_h out_h
+                      (cast wrap i64 max_out) (if final (const i64 1) (const i64 0)))))
+    (if (ge r (const i64 0)) (do (return (cast wrap u64 r))) (do))
+    (if (ne r (const i64 -4)) (do (return (const u64 18446744073709551615))) (do))
+    (let sl (unsafe (call.extern anwebsocket inflate_stored_len ctx)))
+    (if (lt sl (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (let out_n (cast wrap u64 sl))
+    (let okr (bytes.reserve out_h (add out_n (const u64 1))))
+    (let cp (unsafe (call.extern anwebsocket inflate_copy ctx out_h)))
+    (if (lt cp (const i64 0)) (do (return (const u64 18446744073709551615))) (do))
+    (return out_n))
 )

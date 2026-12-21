@@ -71,4 +71,23 @@
       (params (ctx c-int64))
       (ret c-int64)
       (effects alloc)
+      (unwind none))
+    (fn random_bytes
+      (symbol "anws_csprng_bytes")
+      (params (out_h c-int64) (n c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn deflate_stream
+      (symbol "anws_deflate_stream")
+      (params (ctx c-int64) (in_h c-int64) (out_h c-int64) (flush c-int64))
+      (ret c-int64)
+      (effects alloc)
+      (unwind none))
+    (fn inflate_stream
+      (symbol "anws_inflate_stream")
+      (params (ctx c-int64) (in_h c-int64) (out_h c-int64)
+              (max_out c-int64) (final c-int64))
+      (ret c-int64)
+      (effects alloc)
       (unwind none))))

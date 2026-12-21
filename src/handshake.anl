@@ -177,6 +177,33 @@
         (do (set pos (add comma (const u64 1)))))))
     (return found))
 
+  ;; Select the first server preference that appears in the client's offered
+  ;; Sec-WebSocket-Protocol list.  `wanted` may be a single token or a
+  ;; comma-separated preference list; `offered` is the client's raw header.
+  (fn select_subprotocol
+    (params (wanted string) (offered string))
+    (ret string)
+    (effects alloc)
+    (let n (str.len wanted))
+    (if (eq n (const u64 0)) (do (return "")) (do))
+    (let pos (const u64 0))
+    (let chosen "")
+    (let done (const bool false))
+    (while (and (not done) (le pos n)) (do
+      (let comma (call find_byte_from wanted (const u8 44) pos))
+      (let stop (if (eq comma (const u64 18446744073709551615)) n comma))
+      (let item (call trim_ows (str.slice wanted pos (sub stop pos))))
+      (if (and (gt (str.len item) (const u64 0))
+               (call token_list_has_exact offered item))
+        (do
+          (set chosen item)
+          (set done (const bool true)))
+        (do))
+      (if (eq comma (const u64 18446744073709551615))
+        (do (set pos (add n (const u64 1))))
+        (do (set pos (add comma (const u64 1)))))))
+    (return chosen))
+
   (fn parse_dec_u32
     (params (s string))
     (ret i64)
@@ -219,7 +246,9 @@
     (field server_no_context bool)
     (field client_no_context bool)
     (field server_wb u32)
-    (field client_wb u32))
+    (field client_wb u32)
+    (field server_wb_seen bool)
+    (field client_wb_seen bool))
 
   (type struct ext_span
     (field start u64)
@@ -316,16 +345,16 @@
             (if (or (not hasval) (ne swb (const u32 0))) (do (set valid (const bool false)))
               (do
                 (let v (call parse_dec_u32 pval))
-                (if (and (ge v (const i64 8)) (le v (const i64 15)))
+                (if (and (ge v (const i64 9)) (le v (const i64 15)))
                   (do (set swb (cast wrap u32 v)))
                   (do (set valid (const bool false)))))))
             (do))
           (if (call ci_eq pname "client_max_window_bits") (do
-            (if (ne cwb (const u32 0)) (do (set valid (const bool false)))
+            (if (or (ne cwb (const u32 0)) cwb_bare) (do (set valid (const bool false)))
               (do
                 (if hasval (do
                   (let v2 (call parse_dec_u32 pval))
-                  (if (and (ge v2 (const i64 8)) (le v2 (const i64 15)))
+                  (if (and (ge v2 (const i64 9)) (le v2 (const i64 15)))
                     (do (set cwb (cast wrap u32 v2)))
                     (do (set valid (const bool false)))))
                   (do
@@ -371,10 +400,14 @@
       (field server_no_context (const bool false))
       (field client_no_context (const bool false))
       (field server_wb (const u32 15))
-      (field client_wb (const u32 15))))
+      (field client_wb (const u32 15))
+      (field server_wb_seen (const bool false))
+      (field client_wb_seen (const bool false))))
     (if (or (not enable) (eq (str.len ext_hdr) (const u64 0)))
       (do (return none))
       (do))
+    (if (or (eq opt_swb (const u32 0)) (gt opt_swb (const u32 15))) (do (set opt_swb (const u32 15))) (do))
+    (if (or (eq opt_cwb (const u32 0)) (gt opt_cwb (const u32 15))) (do (set opt_cwb (const u32 15))) (do))
     (let n (str.len ext_hdr))
     (let pos (const u64 0))
     (let found (const bool false))
@@ -402,9 +435,16 @@
             opt_cwb))
           (if (lt cwb (const u32 8)) (do (set cwb (const u32 8))) (do)))
           (do))
+        ;; RFC 7692 §7.1.1.1: the server must not return
+        ;; client_no_context_takeover unless the client offered it.  The server
+        ;; may unilaterally promise server_no_context_takeover.
+        (let out_snc (or no_ctx (get offer server_no_context)))
+        (let out_cnc (get offer client_no_context))
         (let hdr "permessage-deflate")
-        (if no_ctx (do
-          (set hdr (str.concat hdr "; server_no_context_takeover"))
+        (if out_snc (do
+          (set hdr (str.concat hdr "; server_no_context_takeover")))
+          (do))
+        (if out_cnc (do
           (set hdr (str.concat hdr "; client_no_context_takeover")))
           (do))
         (if include_swb (do
@@ -418,10 +458,12 @@
         (set result (make deflate_neg
           (field accepted (const bool true))
           (field header hdr)
-          (field server_no_context no_ctx)
-          (field client_no_context no_ctx)
+          (field server_no_context out_snc)
+          (field client_no_context out_cnc)
           (field server_wb swb)
-          (field client_wb cwb))))
+          (field client_wb cwb)
+          (field server_wb_seen include_swb)
+          (field client_wb_seen include_cwb))))
         (do))
       (drop offer)))
     (return result))
@@ -437,7 +479,9 @@
       (field server_no_context (const bool false))
       (field client_no_context (const bool false))
       (field server_wb (const u32 15))
-      (field client_wb (const u32 15))))
+      (field client_wb (const u32 15))
+      (field server_wb_seen (const bool false))
+      (field client_wb_seen (const bool false))))
     (let sp (call ext_span_next hdr (const u64 0)))
     (let seg (str.slice hdr (get sp start) (sub (get sp stop) (get sp start))))
     (let next (get sp next))
@@ -480,7 +524,7 @@
             (if (or (not hasval) swb_seen) (do (set valid (const bool false)))
               (do
                 (let v (call parse_dec_u32 pval))
-                (if (and (ge v (const i64 8)) (le v (const i64 15)))
+                (if (and (ge v (const i64 9)) (le v (const i64 15)))
                   (do (set swb (cast wrap u32 v)) (set swb_seen (const bool true)))
                   (do (set valid (const bool false)))))))
             (do))
@@ -488,7 +532,7 @@
             (if (or (not hasval) cwb_seen) (do (set valid (const bool false)))
               (do
                 (let v2 (call parse_dec_u32 pval))
-                (if (and (ge v2 (const i64 8)) (le v2 (const i64 15)))
+                (if (and (ge v2 (const i64 9)) (le v2 (const i64 15)))
                   (do (set cwb (cast wrap u32 v2)) (set cwb_seen (const bool true)))
                   (do (set valid (const bool false)))))))
             (do))
@@ -510,7 +554,9 @@
           (field server_no_context snc)
           (field client_no_context cnc)
           (field server_wb swb)
-          (field client_wb cwb))))
+          (field client_wb cwb)
+          (field server_wb_seen swb_seen)
+          (field client_wb_seen cwb_seen))))
       (do))
     (return none))
 
@@ -723,11 +769,7 @@
     (if (or (ne host_count (const u32 1)) (eq (str.len host) (const u64 0)))
       (do (return (call handshake_fail (call hs_err_host) (const u32 400) ""))) (do))
     ;; Subprotocol selection (optional; only an offered token may be selected).
-    (let chosen_proto "")
-    (if (and (gt (str.len want_proto) (const u64 0))
-             (call token_list_has_exact protocols want_proto))
-      (do (set chosen_proto want_proto))
-      (do))
+    (let chosen_proto (call select_subprotocol want_proto protocols))
     ;; Extension negotiation.
     (let neg (call negotiate_deflate_server extensions opt_enable_deflate opt_no_ctx opt_swb opt_cwb))
     (let ext_resp (get neg header))
@@ -798,18 +840,18 @@
     (let h "permessage-deflate")
     (if cnc (do (set h (str.concat h "; client_no_context_takeover"))) (do))
     (if snc (do (set h (str.concat h "; server_no_context_takeover"))) (do))
-    (if (and (ge cwb (const u32 8)) (le cwb (const u32 15))) (do
+    (if (and (ge cwb (const u32 9)) (le cwb (const u32 15))) (do
       (set h (str.concat h "; client_max_window_bits="))
       (set h (str.concat h (str.from_u64 (cast wrap u64 cwb)))))
       (do))
-    (if (and (ge swb (const u32 8)) (le swb (const u32 15))) (do
+    (if (and (ge swb (const u32 9)) (le swb (const u32 15))) (do
       (set h (str.concat h "; server_max_window_bits="))
       (set h (str.concat h (str.from_u64 (cast wrap u64 swb)))))
       (do))
     (return h))
 
-  (fn handshake_client_request
-    (params (key string) (opts ws_client_opts))
+  (fn handshake_client_request_impl
+    (params (key string) (opts ws_client_opts) (ext_override string))
     (ret ws_handshake)
     (effects alloc)
     (let host (get opts host))
@@ -843,9 +885,10 @@
       (set req (str.concat req protocols))
       (set req (str.concat req "\r\n")))
       (do))
-    (let ext_offer "")
-    (if offer_deflate (do
-      (set ext_offer (call build_client_ext_offer cnc snc cwb swb))
+    (let ext_len (str.len ext_override))
+    (let ext_offer (if (gt ext_len (const u64 0)) ext_override
+      (if offer_deflate (call build_client_ext_offer cnc snc cwb swb) "")))
+    (if (gt (str.len ext_offer) (const u64 0)) (do
       (set req (str.concat req "Sec-WebSocket-Extensions: "))
       (set req (str.concat req ext_offer))
       (set req (str.concat req "\r\n")))
@@ -869,14 +912,74 @@
       (field client_max_window_bits (const u32 15))
       (field header_len (str.len req)))))
 
+  (fn handshake_client_request
+    (params (key string) (opts ws_client_opts))
+    (ret ws_handshake)
+    (effects alloc)
+    (return (call handshake_client_request_impl key opts "")))
+
+  ;; Generate a client request with an explicit raw Sec-WebSocket-Extensions
+  ;; offer list (allows multiple comma-separated permessage-deflate offers).
+  (fn handshake_client_request_ext
+    (params (key string) (opts ws_client_opts) (ext_offer string))
+    (ret ws_handshake)
+    (effects alloc)
+    (return (call handshake_client_request_impl key opts ext_offer)))
+
+  ;; True when the parsed permessage-deflate response is compatible with at
+  ;; least one offered permessage-deflate configuration.
+  (fn offers_allow_response
+    (params (offers_hdr string) (rcnc bool) (rswb u32) (rswb_seen bool)
+            (rcwb u32) (rcwb_seen bool))
+    (ret bool)
+    (effects alloc)
+    (let n (str.len offers_hdr))
+    (let pos (const u64 0))
+    (let found (const bool false))
+    (while (and (not found) (lt pos n)) (do
+      (let sp (call ext_span_next offers_hdr pos))
+      (let seg (str.slice offers_hdr (get sp start) (sub (get sp stop) (get sp start))))
+      (set pos (get sp next))
+      (drop sp)
+      (let offer (call parse_deflate_offer seg))
+      (let ovalid (get offer valid))
+      (let ocnc (get offer client_no_context))
+      (let oswb (get offer server_wb))
+      (let ocwb (get offer client_wb))
+      (let ocwb_bare (get offer client_wb_bare))
+      (drop offer)
+      (if ovalid (do
+        (let ok (const bool true))
+        (if (and rcnc (not ocnc)) (do (set ok (const bool false))) (do))
+        (if (gt oswb (const u32 0)) (do
+          (if (not rswb_seen) (do
+            (if (lt oswb (const u32 15)) (do (set ok (const bool false))) (do)))
+            (do))
+          (if (and rswb_seen (gt rswb oswb)) (do (set ok (const bool false))) (do)))
+          (do))
+        (if rcwb_seen (do
+          (if (not (or ocwb_bare (gt ocwb (const u32 0))))
+            (do (set ok (const bool false)))
+            (do))
+          (if (and (gt ocwb (const u32 0)) (gt rcwb ocwb))
+            (do (set ok (const bool false)))
+            (do)))
+          (do))
+        (if ok (do (set found (const bool true))) (do)))
+        (do))))
+    (return found))
+
   ;; Parse and validate a 101 response.  The optional `opts` is used to verify
   ;; the selected subprotocol and extension parameters against the offer.
-  (fn handshake_client_parse_opts
-    (params (resp string) (key string) (opts ws_client_opts))
+  (fn handshake_client_parse_opts_impl
+    (params (resp string) (key string) (opts ws_client_opts) (ext_override string))
     (ret ws_handshake)
     (effects alloc)
     (let want_sub (get opts subprotocols))
-    (let offer_deflate (get opts offer_deflate))
+    (let ext_len (str.len ext_override))
+    (let have_ext (gt ext_len (const u64 0)))
+    (let offer_deflate (or (get opts offer_deflate) have_ext))
+    (let off_cnc (get opts client_no_context_takeover))
     (let off_cwb (get opts client_max_window_bits))
     (let off_swb (get opts server_max_window_bits))
     (drop opts)
@@ -992,9 +1095,20 @@
           (do (return (call client_fail resp http_status (call hs_err_extension) key)))
           (do))
         ;; Window bits in a response must not exceed what the client offered
-        ;; when the offer constrained them.
+        ;; when the offer constrained them; unoffered parameters are rejected.
         (let rs (get eneg server_wb))
         (let rc (get eneg client_wb))
+        (let rcnc (get eneg client_no_context))
+        (let rswb_seen (get eneg server_wb_seen))
+        (let rcwb_seen (get eneg client_wb_seen))
+        (if (and have_ext
+                 (not (call offers_allow_response ext_override rcnc rs rswb_seen
+                         rc rcwb_seen)))
+          (do (return (call client_fail resp http_status (call hs_err_extension) key)))
+          (do))
+        (if (and rcnc (not off_cnc))
+          (do (return (call client_fail resp http_status (call hs_err_extension) key)))
+          (do))
         (if (and (gt off_swb (const u32 0))
                  (and (lt off_swb (const u32 15)) (gt rs off_swb)))
           (do (return (call client_fail resp http_status (call hs_err_extension) key)))
@@ -1011,8 +1125,24 @@
           (field server_no_context (const bool false))
           (field client_no_context (const bool false))
           (field server_wb (const u32 15))
-          (field client_wb (const u32 15))))
+          (field client_wb (const u32 15))
+          (field server_wb_seen (const bool false))
+          (field client_wb_seen (const bool false))))
         (return (call hs_result_ok "" "" key expected chosen_proto extensions noneg resp head_len)))))
+
+  (fn handshake_client_parse_opts
+    (params (resp string) (key string) (opts ws_client_opts))
+    (ret ws_handshake)
+    (effects alloc)
+    (return (call handshake_client_parse_opts_impl resp key opts "")))
+
+  ;; Parse a 101 response and validate the negotiated extension against an
+  ;; explicit raw offer list used by handshake_client_request_ext.
+  (fn handshake_client_parse_ext
+    (params (resp string) (key string) (opts ws_client_opts) (ext_offer string))
+    (ret ws_handshake)
+    (effects alloc)
+    (return (call handshake_client_parse_opts_impl resp key opts ext_offer)))
 
   (fn handshake_client_parse
     (params (resp string) (key string))

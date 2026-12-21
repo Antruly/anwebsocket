@@ -13,7 +13,7 @@
           ev_close ev_error
           err_rsv err_opcode err_mask err_non_minimal err_fragmentation
           err_invalid_utf8 err_deflate))
-  (import "../src/crypto.anl" (only accept_key key_valid))
+  (import "../src/crypto.anl" (only accept_key key_valid client_key random_mask_key random_bytes))
   (import "../src/utf8val.anl"
     (only utf8_state state_new feed_bytes state_finish validate_range valid))
   (import "../src/mask.anl"
@@ -30,16 +30,20 @@
   (import "../src/deflate.anl"
     (only zlib_deflate_new zlib_deflate_free zlib_inflate_new zlib_inflate_free
           compress_message decompress_message compress_once decompress_once
-          deflate_into inflate_into deflate_default_level))
+          deflate_into inflate_into deflate_default_level
+          deflate_stream_into inflate_stream_into buf_set_str))
   (import "../src/handshake.anl"
     (only handshake_server handshake_server_opts handshake_client_request
-          handshake_client_parse_opts))
+          handshake_client_parse_opts handshake_client_request_ext
+          handshake_client_parse_ext))
   (import "../src/conn.anl"
     (only ws_conn_new ws_conn_apply_handshake ws_conn_state ws_recv ws_recv_bytes
           ws_conn_append_frame
           ws_next_event ws_has_event ws_send_text ws_send_binary ws_send_ping
           ws_send_pong ws_send_close ws_send_text_frag ws_flush ws_conn_free
-          ws_queue_pong))
+          ws_queue_pong ws_send_begin ws_send_write ws_send_end
+          ws_conn_set_mask_key ws_conn_paused ws_conn_set_paused
+          ws_conn_out_len ws_out_append ws_conn_timeout_close))
 
   (fn hx
     (params (s string))
@@ -870,6 +874,118 @@
     (bytes.free large)
     (return (const unit)))
 
+  (fn test_streaming_conn
+    (params)
+    (ret unit)
+    (effects alloc abort)
+    ;; CSPRNG keys / masks and explicit key override.
+    (let rk (call client_key))
+    (call assert_true (call key_valid rk))
+    (call assert_true (gt (str.len (call random_bytes (const u64 8))) (const u64 0)))
+    (let m1 (call random_mask_key))
+    (let m2 (call random_mask_key))
+    (call assert_true (or (ne m1 m2) (ne m1 (const u32 0))))
+    (let so (call mkok))
+    (let cli (call ws_conn_new (const u32 1) so))
+    (let okmk (call ws_conn_set_mask_key cli (const u32 287454020)))
+    (call assert_eq_bool okmk (const bool true))
+    (let mf (call ws_send_text cli "hi"))
+    (call assert_eq_u32 (cast wrap u32 (str.byte_at mf (const u64 2))) (const u32 17))
+    (call assert_eq_u32 (cast wrap u32 (str.byte_at mf (const u64 3))) (const u32 34))
+    (call assert_eq_u32 (cast wrap u32 (str.byte_at mf (const u64 4))) (const u32 51))
+    (call assert_eq_u32 (cast wrap u32 (str.byte_at mf (const u64 5))) (const u32 68))
+    (call ws_conn_free cli)
+    ;; Uncompressed streaming send with incremental frames.
+    (let so2 (call mkok))
+    (let srv (call ws_conn_new (const u32 0) so2))
+    (let co2 (call mkok))
+    (let cli2 (call ws_conn_new (const u32 1) co2))
+    (call assert_eq_bool (call ws_send_begin cli2 (call op_text)) (const bool true))
+    (let big (call hx (str.repeat "61" (const u64 20000))))
+    (let f1 (call ws_send_write cli2 big))
+    (let f2 (call ws_send_end cli2))
+    (let wire (str.concat f1 f2))
+    (call assert_true (gt (str.len wire) (const u64 20000)))
+    (let got (call ws_recv srv wire (const u64 0) (str.len wire)))
+    (call assert_eq_u64 got (str.len wire))
+    (call assert_eq_u64 (call count_kind srv (call ev_message_complete)) (const u64 1))
+    (call ws_conn_free srv)
+    (call ws_conn_free cli2)
+    ;; Compressed streaming send/echo with context takeover.
+    (let dso (call defopts (const bool false) (const bool false)))
+    (let dsrv (call ws_conn_new (const u32 0) dso))
+    (let dco (call defopts (const bool false) (const bool false)))
+    (let dcli (call ws_conn_new (const u32 1) dco))
+    (call assert_eq_bool (call ws_send_begin dcli (call op_text)) (const bool true))
+    (let msg (str.repeat "hello compressed streaming " (const u64 800)))
+    (let part1 (str.slice msg (const u64 0) (const u64 10000)))
+    (let part2 (str.slice msg (const u64 10000) (sub (str.len msg) (const u64 10000))))
+    (let df1 (call ws_send_write dcli part1))
+    (let df2 (call ws_send_write dcli part2))
+    (let df3 (call ws_send_end dcli))
+    (let dwire (str.concat (str.concat df1 df2) df3))
+    (call assert_true (gt (str.len dwire) (const u64 0)))
+    (let dgot (call ws_recv dsrv dwire (const u64 0) (str.len dwire)))
+    (call assert_eq_u64 dgot (str.len dwire))
+    (call assert_eq_u64 (call count_kind dsrv (call ev_message_complete)) (const u64 1))
+    ;; Empty compressed streaming message and a second takeover message.
+    (call assert_eq_bool (call ws_send_begin dcli (call op_text)) (const bool true))
+    (let de (call ws_send_end dcli))
+    (let dge (call ws_recv dsrv de (const u64 0) (str.len de)))
+    (call assert_eq_u64 dge (str.len de))
+    (call assert_eq_u64 (call count_kind dsrv (call ev_message_complete)) (const u64 1))
+    (call ws_conn_free dsrv)
+    (call ws_conn_free dcli)
+    ;; Pause/resume and close timeout hook.
+    (let pso (call mkok))
+    (let pc (call ws_conn_new (const u32 0) pso))
+    (call ws_conn_set_paused pc (const bool true))
+    (call assert_eq_bool (call ws_conn_paused pc) (const bool true))
+    (let pf (call encode_frame (call op_text) (const bool true) (const bool false) "p" (const bool true) (const u32 3)))
+    (let pr (call ws_recv pc pf (const u64 0) (str.len pf)))
+    (call assert_eq_u64 pr (const u64 0))
+    (call ws_conn_set_paused pc (const bool false))
+    (let pr2 (call ws_recv pc pf (const u64 0) (str.len pf)))
+    (call assert_eq_u64 pr2 (str.len pf))
+    (call assert_eq_u64 (call count_kind pc (call ev_message_complete)) (const u64 1))
+    (let cf (call ws_send_close pc (const u32 1000) ""))
+    (call assert_eq_u32 (call ws_conn_state pc) (const u32 1))
+    (call assert_eq_u32 (call ws_conn_timeout_close pc) (const u32 2))
+    (call ws_conn_free pc)
+    ;; Streaming raw deflate/inflate chunks.
+    (let dc (call zlib_deflate_new (const u32 15) (const i32 -1)))
+    (let ic (call zlib_inflate_new (const u32 15)))
+    (let din (bytes.new (const u64 256)))
+    (let dout (bytes.new (const u64 1024)))
+    (let iout (bytes.new (const u64 4096)))
+    (let allc "")
+    (let n1 (call buf_set_str din "first streaming chunk "))
+    (let c1 (call deflate_stream_into dc din dout (const bool false)))
+    (call assert_true (ne c1 (const u64 18446744073709551615)))
+    (if (gt c1 (const u64 0)) (do
+      (set allc (str.concat allc (bytes.slice_to_string dout (const u64 0) c1))))
+      (do))
+    (let n2 (call buf_set_str din "and the final chunk"))
+    (let c2 (call deflate_stream_into dc din dout (const bool true)))
+    (call assert_true (ne c2 (const u64 18446744073709551615)))
+    (if (gt c2 (const u64 4)) (do
+      (set allc (str.concat allc (bytes.slice_to_string dout (const u64 0) (sub c2 (const u64 4))))))
+      (do))
+    (call assert_true (gt (str.len allc) (const u64 0)))
+    (let cin_h (bytes.new (const u64 256)))
+    (let oka (bytes.append_str cin_h allc))
+    (let i1 (call inflate_stream_into ic cin_h iout (const u64 4096) (const bool true)))
+    (call assert_true (ne i1 (const u64 18446744073709551615)))
+    (let dec (bytes.slice_to_string iout (const u64 0) i1))
+    (call assert_eq_string dec "first streaming chunk and the final chunk")
+    (call zlib_deflate_free dc)
+    (call zlib_inflate_free ic)
+    (bytes.free din)
+    (bytes.free dout)
+    (bytes.free iout)
+    (bytes.free cin_h)
+    (return (const unit)))
+
   (fn main
     (params)
     (ret u32)
@@ -888,6 +1004,7 @@
     (println "test_mask_aligned") (call test_mask_aligned)
     (println "test_deflate_levels") (call test_deflate_levels)
     (println "test_deflate_buf") (call test_deflate_buf)
+    (println "test_streaming_conn") (call test_streaming_conn)
     (println "logic_test: ok")
     (return (const u32 0)))
 )

@@ -57,4 +57,42 @@
     (let dec (call base64_decode_or key bad))
     (let ok (and (eq (str.len dec) (const u64 16)) (not (str.eq dec bad))))
     (return ok))
+
+
+  ;; CSPRNG bytes from the bridge (OpenSSL RAND_bytes).  Returns "" on error.
+  (fn random_bytes
+    (params (n u64))
+    (ret string)
+    (effects alloc)
+    (if (eq n (const u64 0)) (do (return "")) (do))
+    (let h (bytes.new n))
+    (if (le h (const i64 0)) (do (return "")) (do))
+    (let r (unsafe (call.extern anwebsocket random_bytes h (cast wrap i64 n))))
+    (if (ne r (cast wrap i64 n)) (do (bytes.free h) (return "")) (do))
+    (let res (bytes.take_string h))
+    (bytes.free h)
+    (return res))
+
+  ;; Generate a fresh RFC 6455 16-byte client key encoded as 24-char Base64.
+  (fn client_key
+    (params)
+    (ret string)
+    (effects alloc)
+    (let raw (call random_bytes (const u64 16)))
+    (if (ne (str.len raw) (const u64 16)) (do (return "")) (do))
+    (return (call base64_encode raw)))
+
+  ;; A random 32-bit mask key (big-endian key bytes in the wire-style u32).
+  (fn random_mask_key
+    (params)
+    (ret u32)
+    (effects alloc)
+    (let raw (call random_bytes (const u64 4)))
+    (if (ne (str.len raw) (const u64 4)) (do (return (const u32 0))) (do))
+    (let k0 (cast wrap u32 (str.byte_at raw (const u64 0))))
+    (let k1 (cast wrap u32 (str.byte_at raw (const u64 1))))
+    (let k2 (cast wrap u32 (str.byte_at raw (const u64 2))))
+    (let k3 (cast wrap u32 (str.byte_at raw (const u64 3))))
+    (return (bor (shl k0 (const u32 24)) (bor (shl k1 (const u32 16))
+                 (bor (shl k2 (const u32 8)) k3)))))
 )

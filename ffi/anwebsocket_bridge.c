@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include <openssl/evp.h>
+#include <openssl/rand.h>
 #include <zlib.h>
 
 typedef struct AnwsBufHdr {
@@ -319,4 +320,131 @@ int64_t anws_inflate_free(int64_t ctx) {
   free(c->out);
   free(c);
   return 1;
+}
+
+
+/* ---- CSPRNG (OpenSSL RAND_bytes) ---- */
+
+int64_t anws_csprng_bytes(int64_t out_h, int64_t n) {
+  AnwsBufHdr *out = anws_hdr(out_h);
+  if (!out || !out->data || n < 0 || out->cap < n) return -1;
+  if (n > 0 && RAND_bytes(out->data, (int)n) != 1) return -2;
+  out->len = n;
+  return n;
+}
+
+/* ---- streaming permessage-deflate chunks ---- */
+
+/*
+ * Compress one chunk with Z_NO_FLUSH (flush == 0) or Z_SYNC_FLUSH (flush != 0).
+ * The output includes the raw 00 00 ff ff sync-flush marker on flush; callers
+ * strip it for the final RFC 7692 frame.  Returns bytes written (>= 0) or a
+ * negative error (-3 when out_h is too small).
+ */
+int64_t anws_deflate_stream(int64_t ctx, int64_t in_h, int64_t out_h,
+                            int64_t flush) {
+  AnwsZDeflate *c = (AnwsZDeflate *)(uintptr_t)ctx;
+  AnwsBufHdr *in = anws_hdr(in_h);
+  AnwsBufHdr *out = anws_hdr(out_h);
+  if (!c || !c->ok || !in || in->len < 0 || !out || !out->data) return -1;
+  if (in->len > 0 && !in->data) return -1;
+  c->zs.next_in = in->data;
+  c->zs.avail_in = (uInt)in->len;
+  c->zs.next_out = out->data;
+  c->zs.avail_out = (uInt)out->cap;
+  out->len = 0;
+  uLong before = c->zs.total_out;
+  int rc = deflate(&c->zs, flush ? Z_SYNC_FLUSH : Z_NO_FLUSH);
+  if (rc != Z_OK && rc != Z_BUF_ERROR) return -2;
+  if (c->zs.avail_in != 0) return -3;
+  int64_t produced = (int64_t)(c->zs.total_out - before);
+  if (produced < 0 || produced > out->cap) return -2;
+  out->len = produced;
+  return produced;
+}
+
+/*
+ * Inflate one compressed fragment.  `in_h` carries only the frame payload
+ * bytes; when final != 0 the RFC 7692 00 00 ff ff tail is appended internally.
+ * Output is accumulated in the context buffer (reused across calls) and copied
+ * into out_h when it fits; otherwise out_h is emptied and -4 is returned so the
+ * caller can query anws_inflate_stored_len and call anws_inflate_copy.  The
+ * z_stream persists for context takeover and is bounded by max_out (the
+ * remaining decompressed message budget).
+ */
+int64_t anws_inflate_stream(int64_t ctx, int64_t in_h, int64_t out_h,
+                            int64_t max_out, int64_t final) {
+  AnwsZInflate *c = (AnwsZInflate *)(uintptr_t)ctx;
+  AnwsBufHdr *in = anws_hdr(in_h);
+  AnwsBufHdr *out = anws_hdr(out_h);
+  if (!c || !c->ok || !in || in->len < 0 || (in->len > 0 && !in->data) ||
+      !out || max_out < 0)
+    return -1;
+  c->max_out = max_out;
+  c->out_len = 0;
+  c->overflow = 0;
+  out->len = 0;
+  static const uint8_t tail[4] = {0x00, 0x00, 0xff, 0xff};
+  const uint8_t *src = in->len > 0 ? in->data : NULL;
+  int64_t src_pos = 0;
+  int64_t src_len = in->len;
+  int tail_done = final ? 0 : 1;
+  for (;;) {
+    if (c->zs.avail_in == 0) {
+      if (src_pos < src_len) {
+        int64_t chunk = src_len - src_pos;
+        if (chunk > 0x7fffffffLL) chunk = 0x7fffffffLL;
+        c->zs.next_in = (Bytef *)(src + src_pos);
+        c->zs.avail_in = (uInt)chunk;
+        src_pos += chunk;
+      } else if (!tail_done) {
+        c->zs.next_in = (Bytef *)tail;
+        c->zs.avail_in = 4;
+        tail_done = 1;
+      }
+      /* If no input remains, still allow one draining call below when the
+         previous call filled the output buffer. */
+    }
+    if (c->out_len >= c->max_out) {
+      uint8_t probe = 0;
+      c->zs.next_out = &probe;
+      c->zs.avail_out = 1;
+      int prc = inflate(&c->zs, Z_SYNC_FLUSH);
+      if (prc == Z_STREAM_END) break;
+      if (prc != Z_OK && prc != Z_BUF_ERROR) return -3;
+      if (c->zs.avail_out == 0) return -2;
+      break;
+    }
+    if (!anws_inflate_grow(c, c->out_len + 1)) return -2;
+    int64_t room = c->out_cap - c->out_len;
+    if (room <= 0) return -2;
+    if (room > 0x7fffffffLL) room = 0x7fffffffLL;
+    c->zs.next_out = c->out + c->out_len;
+    c->zs.avail_out = (uInt)room;
+    int rc = inflate(&c->zs, Z_SYNC_FLUSH);
+    int64_t produced = room - (int64_t)c->zs.avail_out;
+    c->out_len += produced;
+    if (c->out_len > c->max_out) return -2;
+    if (rc == Z_STREAM_END) break;
+    if (rc != Z_OK && rc != Z_BUF_ERROR) return -3;
+    int source_done = (src_pos >= src_len && tail_done &&
+                       c->zs.avail_in == 0);
+    if (source_done) {
+      if (c->zs.avail_out > 0) break;
+      /* The output buffer filled exactly; loop to grow and drain any
+         inflater-buffered output.  The max_out probe is handled above. */
+      continue;
+    }
+    if (rc == Z_BUF_ERROR && produced == 0 && c->zs.avail_out > 0 &&
+        c->zs.avail_in > 0) {
+      return -3;
+    }
+  }
+  if (c->out_len == 0) return 0;
+  if (out->data && out->cap >= c->out_len) {
+    memcpy(out->data, c->out, (size_t)c->out_len);
+    out->len = c->out_len;
+    return c->out_len;
+  }
+  return -4;
 }
