@@ -454,8 +454,9 @@ typedef enum anws_hs_field {
 } anws_hs_field;
 
 /* Connection event returned by anws_conn_poll_event().  payload/reason point
- * into connection-owned buffers valid until the next poll or free; they are
- * NULL when the corresponding length is 0. */
+ * into connection-owned buffers valid until the next feed, a poll that
+ * materializes a copied fallback payload, or free; they are NULL when the
+ * corresponding length is 0. */
 typedef struct anws_event {
     uint32_t kind;          /* ANWS event kind 0..7 (model ev_*) */
     uint32_t opcode;        /* RFC 6455 opcode */

@@ -59,6 +59,8 @@ make build-bench           # build/bench_uws、build/bench_anwebsocket(+_baselin
 make bench                 # REPEATS=3 ROUNDS=15 交替基准
 make lib                   # C ABI 共享库 build/libanwebsocket.so
 make capi-test             # C ABI ctypes + C11 smoke 测试
+make conn-extra-test       # 额外流式/压缩/关闭/window bits 检查
+make e2e-transport-test    # 真实回环 TCP + TLS 端到端测试
 make bench-capi            # 可选 C ABI 微基准（非 HttpArena 结果）
 ```
 
@@ -286,9 +288,12 @@ free <slot>
 | `tests/fuzz_test.py` | 9 项检查通过，0 失败（2930 条随机/变异/合法流） |
 | `tests/capi_smoke.py` | 953 通过，0 失败（ctypes 调 C ABI；连接层、可复用上下文、增量解压与 181 个移植用例） |
 | `tests/capi_c_smoke.c` | 145 项检查通过（C11 链接/ABI smoke，含握手/连接/流式发送） |
+| `tests/conn_extra_test.py` | 21 通过，0 失败（流式压缩 takeover/no-context、压缩炸弹上限、单次 feed 多消息、分片间 ping、跨分片非法 UTF-8、多 offer/window bits 8、CSPRNG 掩码键、延迟 outbox） |
+| `tests/e2e_transport.py` | 16 通过，0 失败（真实回环 127.0.0.1 TCP 与 TLS：握手、压缩回显、流式二进制回显、ping/pong、关闭） |
 
-RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（包括未运行上游
-Autobahn runner）见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
+RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（已尝试上游 Autobahn
+runner，但该包仅支持 Python 2.7，本机无法运行，改用完整 wire-level 移植）
+见 [docs/COMPLIANCE.md](docs/COMPLIANCE.md)。
 
 ## 基准（摘要）
 
@@ -321,13 +326,17 @@ RSS 均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 另有独立的 C ABI 微基准（`make bench-capi`），对比一次性与可复用上下文
 C 调用、libuvcpp 自有解析器、uWebSockets UTF-8 校验、直接 zlib，以及同源帧层/
 模式参考，并新增握手、连接层 echo/分片/ping/close、压缩 takeover vs no-takeover
-与流式发送负载。3×9 轮核心 0 绑核结果（宿主负载约 7.8）：帧层相对参考为
-`frame_parse_small` 2.33×、`frame_build_256` 5.52×、`text_utf8_1k` 2.90×、
-`text_utf8_64k` 2.17×，掩码 8.26×/10.00×，`permessage_deflate_4k` 1.01×
-（zlib 物理地板）。握手没有独立 uWS/libuvcpp 参考，报告绝对延迟/Ir；连接层
-功能负载比原始帧解析/构建多做大量工作（相对帧参考 0.08×–0.26×），流式发送
-为一次性发送的 0.49×，均如实列为功能开销。完整表格、宿主负载、Ir、连接层
-比值与拷贝口径见 [docs/C_API.md](docs/C_API.md)。
+与流式发送负载。3×9 轮核心 0 绑核结果（宿主负载约 7.0–7.4）：帧层相对参考为
+`frame_parse_small` 2.37×、`frame_build_256` 5.52×、`text_utf8_1k` 2.83×、
+`text_utf8_64k` 2.22×，掩码 7.33×/10.46×，`permessage_deflate_4k` 0.99×
+（zlib 物理地板）。握手没有独立 uWS/libuvcpp 参考，报告绝对延迟/Ir（3.81 us /
+4.94 us）；连接层本次相对基线提升 4.3×–16.0×（conn_echo_1k 213 ns、
+conn_echo_64k 6.96 us、conn_fragment_64k 9.89 us、conn_ping_pong 103 ns、
+conn_close 158 ns、stream_send_64k 10.9 us、压缩 takeover/noctx
+16.9/18.5 us），相对同源参考为 1.07×/1.41×/1.26×/1.11×/1.69×、压缩
+1.09×/0.90×、流式 vs 一次性 0.67×；要求的连接层 ≥2× 未达到，剩余拷贝、
+事件轮询与 zlib 成本如实记录于 [docs/C_API.md](docs/C_API.md) 与
+[docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 贡献与许可
 

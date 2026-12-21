@@ -1,0 +1,4 @@
+./scripts/build_anl.sh src/main.anl build/anwebsocket native
+./scripts/build_anl.sh tests/logic_test.anl build/logic_test native
+python3 tests/autobahn_matrix.py
+autobahn_matrix: 216 passed, 0 failed (216 cases, 216000 messages)

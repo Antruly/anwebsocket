@@ -63,6 +63,8 @@ make build-bench           # build/bench_uws, build/bench_anwebsocket(+_baseline
 make bench                 # REPEATS=3 ROUNDS=15 alternating benchmark
 make lib                   # C ABI shared library build/libanwebsocket.so
 make capi-test             # C ABI ctypes + C11 smoke tests
+make conn-extra-test       # extra streaming/compression/close/window-bits checks
+make e2e-transport-test    # real loopback TCP + TLS end-to-end test
 make bench-capi            # optional C ABI microbenchmark (not HttpArena)
 ```
 
@@ -338,10 +340,15 @@ Latest local run (`make build` and the Python suites):
 | `tests/fuzz_test.py` | 9 checks passed, 0 failed (2930 random/mutated/valid streams) |
 | `tests/capi_smoke.py` | 953 passed, 0 failed (C ABI via ctypes; connection layer, reusable contexts, incremental inflate; 181 ported Autobahn/vector cases) |
 | `tests/capi_c_smoke.c` | 145 checks PASS (C11 link/ABI smoke incl. handshake/connection/streaming) |
+| `tests/conn_extra_test.py` | 21 passed, 0 failed (streaming PMD takeover/no-context, compression bomb cap, direct multi-message feed, interleaved ping, invalid UTF-8 fragments, multi-offer/window-bits 8, CSPRNG mask keys, deferred outbox) |
+| `tests/e2e_transport.py` | 16 passed, 0 failed (real loopback `127.0.0.1` TCP and TLS: handshake, compressed echo, streaming binary echo, ping/pong, close) |
 
+`make capi-test` covers the two C API suites; `make conn-extra-test` and
+`make e2e-transport-test` cover the extra connection and real-transport tests.
 See [docs/COMPLIANCE.md](docs/COMPLIANCE.md) for RFC clause mapping, Autobahn
-coverage details, negotiation semantics and known limitations (including the
-upstream Autobahn runner not being executed here).
+coverage details, negotiation semantics and known limitations (the upstream
+Autobahn runner was attempted but is Python 2.7-only on this host; the full
+wire-level port is used instead).
 
 ## Benchmarks (summary)
 
@@ -382,14 +389,20 @@ reusable-context C calls through `libanwebsocket.so` with libuvcpp's own
 parser, uWebSockets UTF-8 validation, direct zlib, and same-harness frame/
 alternate-mode references, including handshake, connection echo/fragmented/
 ping/close, compressed context-takeover vs no-takeover and streaming send.
-In the 3x9-round run on core 0 (host load ~7.8), the frame/reference lanes are
-2.33x libuvcpp for `frame_parse_small`, 5.52x for `frame_build_256`, 2.90x
-uWebSockets for `text_utf8_1k`, 2.17x for `text_utf8_64k`, 8.26x/10.00x for
-mask and 1.01x wall time for `permessage_deflate_4k` (zlib floor). Handshake
+In the 3x9-round run on core 0 (host load ~7.0-7.4), the frame/reference lanes are
+2.37x libuvcpp for `frame_parse_small`, 5.52x for `frame_build_256`, 2.83x
+uWebSockets for `text_utf8_1k`, 2.22x for `text_utf8_64k`, 7.33x/10.46x for
+mask and 0.99x wall time for `permessage_deflate_4k` (zlib floor). Handshake
 lanes have no standalone uWS/libuvcpp reference and report absolute latency/
-Ir; connection-layer feature lanes do more work than raw frame parse/build
-(0.08x–0.26x their frame refs) and streaming send is 0.49x one-shot, listed
-honestly as feature overhead.
+Ir (3.81 us / 4.94 us). Connection-layer lanes improved 4.3x-16.0x over the
+previous baseline (`conn_echo_1k` 213 ns, `conn_echo_64k` 6.96 us,
+`conn_fragment_64k` 9.89 us, `conn_ping_pong` 103 ns, `conn_close` 158 ns,
+`stream_send_64k` 10.9 us, compression takeover/no-context 16.9/18.5 us);
+ratios vs same-harness references are 1.07x/1.41x/1.26x/1.11x/1.69x,
+1.09x/0.90x and 0.67x for streaming send vs one-shot. The requested >=2x
+connection-lane multiple was **not** reached; the remaining copies, event
+polling and zlib costs are reported honestly in [docs/C_API.md](docs/C_API.md)
+and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 See the full table, host load, Ir, connection ratios and copy semantics in
 [docs/C_API.md](docs/C_API.md).
 

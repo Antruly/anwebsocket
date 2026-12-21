@@ -188,10 +188,13 @@ system/Python zlib decoder (`tests/compression_test.py`).
 - Negotiation (`negotiate_deflate_server` / `parse_deflate_response`):
   - accepts `permessage-deflate` offers with `server_no_context_takeover`,
     `client_no_context_takeover`, `server_max_window_bits=9..15` (value
-    required) and `client_max_window_bits[=9..15]`; window bits 8 is rejected
-    because zlib raw streams require at least 9 (RFC 7692 allows 8..15, so this
-    is a documented interoperability restriction; direct connection options
-    map 8 to 9 for compatibility);
+    required) and `client_max_window_bits[=9..15]`; an offer requesting
+    window bits 8 is rejected because zlib raw streams require at least 9
+    (RFC 7692 allows 8..15, so this is a documented interoperability
+    restriction; server options of 8 are rounded up to 9 before
+    advertisement, direct connection options map 8 to 9, raw
+    `anws_deflate_ctx_new`/`anws_inflate_ctx_new` clamp 8 to 9, and
+    `anws_pmd_new` rejects 8);
   - rejects malformed/unknown parameters or duplicate parameters by ignoring
     that offer, selects the first valid offer from a comma-separated offer
     list, and supports quoted parameter values;
@@ -266,7 +269,9 @@ the client side:
   child process (`ANWS_MATRIX_JOBS`, default 2) so its AnLang runtime memory
   is released when the case ends; run under `ulimit -v 3000000` (peak single-
   case RSS observed ~0.76 GiB (795,692 KiB), no cgroup OOM).  Set `ANWS_MATRIX_COUNT=N` for a
-  reduced-count smoke run.
+  reduced-count smoke run. Rerun after the connection-layer rework:
+  `autobahn_matrix: 216 passed, 0 failed (216 cases, 216000 messages)` under
+  the same 3 GiB ulimit; raw output in `results/autobahn-matrix-final.txt`.
 
 Additional vectors in `tests/vectors_test.py` (165 checks):
 
@@ -287,7 +292,16 @@ and auto-reply bytes; the same sessions are replayed through `recv-bytes`.
 `tests/fuzz_test.py` runs random/mutated/valid streams (9 checks, 2930
 streams). `tests/logic_test.anl` exercises the AnLang API directly, including
 streaming send, streaming inflate/send chunks, CSPRNG keys/mask override,
-pause/resume and close timeout.
+pause/resume and close timeout. `tests/conn_extra_test.py` adds 21
+connection-layer streaming/compression-bomb/close/window-bits checks.
+`tests/e2e_transport.py` drives both C ABI connection endpoints over real
+loopback TCP and TLS sockets (16 checks: Upgrade handshake, compressed large
+echo, 40 KiB streaming binary echo, ping/pong, close) with Python supplying
+only the transport; the library itself remains sans-IO. `build/logic_test` and
+`build/capi_c_smoke` pass under Valgrind memcheck (`--leak-check=no
+--error-exitcode=99`, no invalid accesses); an `anws_close_parse` lifetime
+bug was found and fixed. An ASan-instrumented library build is not part of
+this toolchain; memcheck covers the native checks.
 
 ## 7. Known limitations and non-goals
 
@@ -301,24 +315,32 @@ pause/resume and close timeout.
   `header_len`).
 - The header parser requires `Host` (HTTP/1.1) and rejects obs-fold and bare
   LF; it does not accept HTTP/1.0 upgrades.
-- Window bits 8 is rejected in permessage-deflate negotiation (and by C ABI
-  zlib/PMD constructors) because zlib raw streams require 9..15; direct
-  connection numeric options map 8 to 9. This is a documented deviation from
-  RFC 7692's 8..15 range.
+- Window bits 8 in permessage-deflate negotiation is rejected (offer not
+  accepted; C ABI `anws_pmd_new` returns 0) because zlib raw streams require
+  9..15; a server option of 8 is rounded up to 9 before being advertised,
+  direct connection numeric options map 8 to 9, and raw zlib context
+  constructors clamp supplied window bits to 9..15. This is a documented
+  deviation from RFC 7692's 8..15 range.
 - Client mask keys default to CSPRNG (`RAND_bytes`); a nonzero `mask_seed` is
   an explicit reproducible test mode and must not be used in production.
-- The event queue pins payload strings until consumed; applications that never
-  call `ws_next_event`/`anws_conn_poll_event` accumulate pins until free.
-- The connection layer owns event/outbox copies for API safety; the C ABI
-  connection benchmark is therefore slower per message than raw frame parse/
-  build (ratios are reported honestly in `docs/C_API.md`/`docs/BENCHMARKS.md`).
+- Events use zero-copy spans into connection-owned core/reassembly buffers;
+  if the buffer is about to be reused while an event is still queued, or for
+  the AnLang `ws_recv_bytes` path, payloads are copied to owned/pinned
+  storage. Applications that never poll events still accumulate queued event
+  records (and any detached copies) until polled/free.
+- The connection layer now shares one core allocation for small buffers and
+  defers single-frame outbound materialization to `anws_conn_out_read`, so its
+  C ABI overhead is much lower than before; connection feature lanes still do
+  more work than the raw frame parse/build reference (ratios are reported
+  honestly in `docs/C_API.md`/`docs/BENCHMARKS.md`).
 - The FFI bridge relies on the current AnLang `bytes` handle layout
   `{data, len, cap}` (24 bytes) and does not grow those buffers. Binding
   regressions are caught by `ffi-check`/tests against the pinned toolchain.
-- The upstream Autobahn runner, Python `websockets` differential and real
-  loopback socket integration were not run; the full 12.x/13.x corpus is
-  covered by the wire-level port above. No WebSocket server/transport is
-  bundled.
+- The upstream Autobahn runner was attempted but is Python 2.7-only on this
+  host (no Python 2, docker shim lacks run); the full 12.x/13.x corpus is
+  covered by the wire-level port above. Real loopback TCP and TLS transport is
+  exercised via `tests/e2e_transport.py` with Python supplying sockets/ssl; no
+  WebSocket server or transport is bundled inside the library itself.
 
 ## 8. C ABI coverage
 

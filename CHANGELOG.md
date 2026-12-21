@@ -8,6 +8,37 @@ Commits; while pre-1.0, releases increment the minor version.
 
 ### Added
 
+- Connection-layer performance and zero-copy rework: connection state, a
+  small event ring, a small receive buffer and a small outbox now share one
+  core bytes-handle allocation per `ws_conn`/`anws_conn`; field access uses
+  raw 64-bit loads/stores; inbound frames are unmasked in place and events are
+  zero-copy spans into connection-owned buffers (with owned copies only when a
+  buffer must be reused before polling); complete uncompressed data frames are
+  parsed directly from caller input into the reassembly buffer (no
+  receive-buffer copy); single-frame outbound messages and auto pong/close
+  replies are deferred and materialized directly in `anws_conn_out_read` /
+  `ws_flush`; streaming send appends emitted frames directly to the outbox;
+  close frames are built directly into the inline outbox; the C ABI
+  connection handle reuses the core handle (no separate carrier allocation).
+  `ws_conn`/`anws_conn` event payload/reason spans are valid until the next
+  feed/materializing poll/free.
+- Connection-layer tests: `tests/conn_extra_test.py` (21 checks: streaming
+  compressed takeover/no-context, compression-bomb `max_message` cap, multiple
+  messages in one feed, interleaved control frames, invalid UTF-8 across
+  fragments, multi-offer/window-bits policy, CSPRNG mask keys, deferred outbox
+  two-phase semantics) and `tests/e2e_transport.py` (16 checks over real
+  loopback TCP and TLS sockets with Python supplying the transport), plus
+  `make conn-extra-test` and `make e2e-transport-test` targets.
+- Autobahn upstream runner attempt: PyPI `autobahntestsuite` 25.10.1 was
+  downloaded and installed into a temporary venv, but it is Python 2.7-only
+  (syntax-incompatible with Python 3.12); no Python 2 interpreter is present
+  and the local `docker` shim lacks `run`/`version`, so the runner was not
+  executed. The wire-level port and matrices remain the compliance oracle.
+- Window-bits-8 policy refined and documented: negotiation rejects offers
+  requesting 8, a server option of 8 is rounded up to 9 before advertisement,
+  raw C ABI zlib context constructors clamp to 9..15, and `anws_pmd_new`
+  rejects 8.
+
 - C ABI shared library (`make lib` -> `build/libanwebsocket.so`;
   `include/anwebsocket.h`, `src/capi.anl`) exporting the initial 62 `anws_` symbols (extended to 103 below):
   incremental frame parser handles (`anws_parser_new/new_ex/free/reset/execute/
@@ -120,6 +151,19 @@ Commits; while pre-1.0, releases increment the minor version.
   host load, median/min, Callgrind Ir and per-lane verdicts; results and
   honest feature-overhead ratios are recorded in `docs/C_API.md` and
   `docs/BENCHMARKS.md`.
+
+### Fixed
+
+- `anws_close_parse` copied the parsed close reason from a zero-copy string
+  view after freeing the temporary input handle, a use-after-free detected by
+  Valgrind on `build/capi_c_smoke`; the copy now happens before the input
+  handle is released. `build/logic_test` and `build/capi_c_smoke` pass under
+  Valgrind memcheck (`--leak-check=no`).
+- Compressed outgoing messages reserve the deflate output capacity
+  (`n + n/8 + 512` for whole messages, accumulated bound for streaming end)
+  before calling the bridge; previously the reusable 4 KiB staging buffer
+  could truncate compressed payloads above its capacity (caught by the
+  Autobahn 12.x 131072-byte fragmented/json and lena512 cases).
 
 ### Changed
 

@@ -1,0 +1,19 @@
+Autobahn upstream runner attempt (2026-12-21 UTC)
+
+reference checkout: autobahntestsuite commit 9afe7cf (Python 2.7 classifiers in setup.py)
+wstest: not installed
+python3 -c "import autobahntestsuite": ModuleNotFoundError
+
+pip download --no-deps autobahntestsuite:
+  Downloaded autobahntestsuite-25.10.1.tar.gz
+python3 -m venv <tmp> && pip install autobahntestsuite:
+  rc=0
+wstest invocation after copying missing sdist files:
+  SyntaxError: multiple exception types must be parenthesized (except Exception, e)
+  -> package requires Python 2.7; no python2/python2.7 interpreter on host
+
+docker info / docker version / docker run --rm hello-world:
+  docker shim: unsupported command
+
+Result: upstream Autobahn runner not executable on this host; compliance uses the
+wire-level port in tests/autobahn_test.py and tests/autobahn_matrix.py.

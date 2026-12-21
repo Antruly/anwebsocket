@@ -1,0 +1,3 @@
+autobahntestsuite 25.10.1 downloaded from PyPI and installed into a temporary
+Python 3.12 venv (pip rc=0); wstest cannot run because the package source is
+Python 2.7-only (see results/autobahn-runner-attempt.txt).

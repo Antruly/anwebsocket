@@ -1,0 +1,7 @@
+./scripts/build_anl.sh src/main.anl build/anwebsocket native
+./scripts/build_anl.sh tests/logic_test.anl build/logic_test native
+python3 tests/capi_smoke.py
+note: 181 Autobahn/vector wire/UTF-8/close cases
+note: connection layer handshake/events/streaming/pmd cases
+capi_smoke: 953 passed, 0 failed
+capi_c_smoke: 145 checks PASS

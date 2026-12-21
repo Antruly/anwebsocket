@@ -111,13 +111,19 @@ not be used concurrently from multiple threads.
   Accessors return copied/carrier-owned data; `anws_hs_copy` uses the
   two-phase buffer contract. It is single-threaded; `anws_hs_free` is a no-op
   for `<= 0` or an already-freed handle.
-- `anws_conn` owns the protocol state machine, event queue, outbox, pending
-  input buffer, message reassembly buffer, zlib streams and two reusable event
-  payload/reason buffers. `anws_conn_poll_event` returns pointers valid until
-  the next poll or `anws_conn_free` (NULL when the length is 0).
-  `anws_conn_out_read` drains the outbox; `anws_conn_free` releases
-  everything and is a no-op for `<= 0` or already-freed handles. A connection
-  is single-threaded like every other handle.
+- `anws_conn` owns the protocol state machine, event queue, outbox, receive
+  and reassembly buffers, zlib streams and (lazily) two copied-event scratch
+  buffers. State, a small event ring, a small inline receive buffer and a
+  small inline outbox share one core allocation; larger traffic promotes to
+  heap buffers. `anws_conn_poll_event` returns pointers either directly into
+  connection-owned spans (zero-copy for ordinary frames/reassembled messages)
+  or into the copied-event scratch buffers; they are valid until the next
+  feed, a poll that materializes a copied fallback payload, or
+  `anws_conn_free` (NULL when the length is 0). `anws_conn_out_read` drains
+  the outbox (single-frame sends are materialized directly into the caller
+  buffer); `anws_conn_free` releases everything and is a no-op for `<= 0`
+  handles (do not free an already-freed handle). A connection is
+  single-threaded like every other handle.
 - C input buffers are never retained after a call returns; the caller may
   immediately reuse or free them. Output bytes are copied into caller buffers
   except for the explicit pointer accessors above.
@@ -470,7 +476,9 @@ bits; decompression uses the peer-side window bits. A no-context flag on the
 relevant side recreates that direction's zlib stream for each message;
 otherwise streams persist across messages. Window bits must be 9..15
 (`anws_pmd_new` returns 0 otherwise; negotiation rejects window-bits 8
-offers/responses); level outside 0..9 uses the default level 3. Compression strips the sync-flush tail;
+offers/responses, and a server option of 8 is rounded up to 9 before it is
+advertised; raw `anws_deflate_ctx_new`/`anws_inflate_ctx_new` clamp supplied
+window bits to 9..15); level outside 0..9 uses the default level 3. Compression strips the sync-flush tail;
 decompression appends it and bounds output by `max_out` (0 = 64 MiB).
 
 The output buffer is owned by the context and exposed by
@@ -714,7 +722,30 @@ the target process.
   one-shot, reusable context, handshake, connection and streaming APIs (145
   checks).
 - Both suites pass: `capi_smoke: 953 passed, 0 failed`;
-  `capi_c_smoke: 145 checks PASS`.
+  `capi_c_smoke: 145 checks PASS`. Valgrind memcheck
+  (`--leak-check=no --error-exitcode=99`) on `build/logic_test` and
+  `build/capi_c_smoke` reports no invalid reads/writes (an `anws_close_parse`
+  use-after-free found this way was fixed).
+- Extra connection/streaming/security coverage in `tests/conn_extra_test.py`
+  (21 checks): compressed streaming takeover/no-context at 112 KiB with
+  incremental fragments, streaming compressed bomb rejected by `max_message`,
+  two messages in one feed, interleaved ping during fragmented message,
+  invalid UTF-8 across fragments, multi-offer window-bit fallback, window-bit
+  8 policy, CSPRNG mask-key variation and deferred outbox size/too-small
+  preservation.
+- Real loopback transport coverage in `tests/e2e_transport.py` (16 checks):
+  both ends of the C ABI connection layer driven over real `127.0.0.1` TCP
+  sockets and over TLS (Python `ssl` around the same sockets), including
+  Upgrade handshake, permessage-deflate large compressed echo, 40 KiB
+  streaming binary echo, ping/pong and close handshake. The library remains
+  sans-IO; the test supplies only the transport and socket pump.
+- Upstream Autobahn runner status: the PyPI `autobahntestsuite` 25.10.1
+  source was downloaded and inspected, but it is Python 2.7-only (`except
+  Exception, e` fails under Python 3.12), no Python 2 interpreter is present,
+  and the local `docker` shim does not implement `run`/`version`; the runner
+  was therefore not executed. Compliance evidence remains the full wire-level
+  Autobahn port and compression matrices described in
+  [docs/COMPLIANCE.md](COMPLIANCE.md).
 
 ## Microbenchmark (not an HttpArena result)
 
@@ -744,8 +775,8 @@ connection echo with context takeover vs no-takeover, and streaming send
 (4 KiB chunks) vs one-shot 64 KiB send, each compared with a matching
 frame-layer or alternate-mode lane in the same harness. The reported run used
 `PASSES=3 ROUNDS=9` (27 samples per lane, alternating order), `taskset -c 0`,
-median/min ns per operation; host load average was `7.78 8.49 7.78` at start
-and `7.29 8.13 7.72` at end. Ir is collected with Callgrind
+median/min ns per operation; host load average was `7.40 7.41 7.05` at start
+and `6.99 7.28 7.02` at end. Ir is collected with Callgrind
 `--collect-atstart=no --toggle-collect=<measured helper>` and `LD_BIND_NOW=1`
 (parse: one 64-frame block divided by 64; deflate/connection-pmd: 10 calls
 divided by 10 and handshake: 5000 calls divided by 5000 to exclude one-time
@@ -772,49 +803,66 @@ PLT/context setup) is retained for comparison:
 
 | workload | unit | old/anws median/min ns | new median/min ns | ref median/min ns | old ref/anws | new ref/new | new Ir | ref Ir | ref |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 57.64 / 46.94 | - | 475.94 / 403.87 | 8.26x | 8.26x | 411 | 2530 | uvcpp |
-| mask_unmask_64k | bytes | 2910.92 / 2547.43 | - | 29103.88 / 24875.92 | 10.00x | 10.00x | 18555 | 155746 | uvcpp |
-| frame_parse_small | frames | 116.44 / 97.73 | 29.39 / 23.15 | 68.44 / 59.92 | 0.59x | 2.33x | 341 | 713 | uvcpp |
-| frame_build_256 | frames | - | 19.96 / 16.83 | 110.27 / 94.80 | - | 5.52x | 265 | 993 | uvcpp |
-| text_utf8_1k | bytes | 19.83 / 15.36 | 21.30 / 18.08 | 61.67 / 52.19 | 3.11x | 2.90x | 285 | 672 | uws |
-| text_utf8_64k | bytes | 1308.16 / 1115.14 | 1302.05 / 1083.84 | 2823.13 / 2379.76 | 2.16x | 2.17x | 7845 | 40992 | uws |
-| permessage_deflate_4k | messages | 7827.21 / 7087.86 | - | 7924.75 / 6994.27 | 1.01x | 1.01x | 46015 | 43923 | zlib |
-| handshake_server | handshakes | - | 4009.96 / 3502.00 | - | - | - | 28211 | - | none |
-| handshake_client | handshakes | - | 5140.21 / 4483.83 | - | - | - | 34895 | - | none |
-| conn_echo_1k | messages | - | 1926.13 / 1745.95 | 232.88 / 200.00 | - | 0.12x | 6553 | 3216 | frame |
-| conn_echo_64k | messages | - | 102943.30 / 93252.15 | 10009.91 / 8733.40 | - | 0.10x | 253518 | 161945 | frame |
-| conn_fragment_64k | messages | - | 157088.61 / 141714.25 | 12718.29 / 11306.05 | - | 0.08x | 409357 | 200051 | frame |
-| conn_ping_pong | messages | - | 446.33 / 389.16 | 117.27 / 103.27 | - | 0.26x | 3464 | 2124 | frame |
-| conn_close | handshakes | - | 1306.53 / 1123.13 | 339.26 / 285.59 | - | 0.26x | 12096 | 4881 | frame |
-| conn_pmd_takeover_4k | messages | - | 30897.20 / 26896.40 | 36115.52 / 30645.05 | - | 1.17x | 111014 | 186768 | noctx |
-| conn_pmd_noctx_4k | messages | - | 36188.65 / 30912.38 | 31508.08 / 26149.01 | - | 0.87x | 186768 | 111014 | takeover |
-| stream_send_64k | messages | - | 153585.59 / 131792.53 | 75476.50 / 65115.17 | - | 0.49x | 409065 | 230748 | oneshot |
+| mask_unmask_1k | bytes | 62.06 / 50.51 | - | 455.16 / 389.14 | 7.33x | 7.33x | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 2738.95 / 2394.86 | - | 28643.49 / 24084.12 | 10.46x | 10.46x | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 112.93 / 99.32 | 28.28 / 24.90 | 67.14 / 57.69 | 0.59x | 2.37x | 341 | 713 | uvcpp |
+| frame_build_256 | frames | - | 19.49 / 16.75 | 107.63 / 92.14 | - | 5.52x | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 19.13 / 16.79 | 20.65 / 16.83 | 58.52 / 51.38 | 3.06x | 2.83x | 288 | 672 | uws |
+| text_utf8_64k | bytes | 1216.16 / 1037.42 | 1206.30 / 1041.88 | 2679.82 / 2298.34 | 2.20x | 2.22x | 7848 | 40992 | uws |
+| permessage_deflate_4k | messages | 7703.95 / 6839.48 | - | 7593.15 / 6688.30 | 0.99x | 0.99x | 46015 | 43923 | zlib |
+| handshake_server | handshakes | - | 3806.73 / 3345.72 | - | - | - | 27813 | - | - |
+| handshake_client | handshakes | - | 4936.98 / 4345.50 | - | - | - | 34895 | - | - |
+| conn_echo_1k | messages | - | 213.41 / 181.00 | 229.09 / 197.13 | - | 1.07x | 3345 | 3216 | frame |
+| conn_echo_64k | messages | - | 6964.25 / 6081.74 | 9829.24 / 8440.52 | - | 1.41x | 146129 | 161945 | frame |
+| conn_fragment_64k | messages | - | 9892.37 / 8352.94 | 12495.52 / 10694.46 | - | 1.26x | 173932 | 200053 | frame |
+| conn_ping_pong | messages | - | 103.26 / 90.01 | 114.15 / 98.44 | - | 1.11x | 1298 | 2124 | frame |
+| conn_close | handshakes | - | 158.10 / 138.07 | 267.03 / 228.19 | - | 1.69x | 2013 | 4012 | frame |
+| conn_pmd_takeover_4k | messages | - | 16862.56 / 14422.14 | 18419.73 / 15984.36 | - | 1.09x | 103163 | 178572 | noctx |
+| conn_pmd_noctx_4k | messages | - | 18524.39 / 16170.73 | 16741.03 / 14578.68 | - | 0.90x | 178572 | 103163 | takeover |
+| stream_send_64k | messages | - | 10884.40 / 9462.76 | 7267.45 / 6176.25 | - | 0.67x | 186944 | 199857 | oneshot |
 
-Ratios are `ref / new` (values below 1x mean the new lane is slower). Frame
-lanes vs references: `frame_parse_small` 2.33x (Ir 341 vs 713 = 2.09x),
-`frame_build_256` 5.52x (Ir 265 vs 993 = 3.75x), `text_utf8_1k` 2.90x
-(Ir 285 vs 672 = 2.36x), `text_utf8_64k` 2.17x (Ir 7845 vs 40992 = 5.23x),
-mask 8.26x/10.00x, `permessage_deflate_4k` 1.01x wall (Ir 46015 vs 43923,
-+4.8% vs direct zlib; zlib's DEFLATE+INFLATE core is ~95% of the Ir, so the
-wrapper is at the zlib floor). All frame-lane targets are met.
+Raw output is kept in `results/bench-capi-final.txt` (baseline before this
+round in `results/baseline-bench-capi.txt`). Ratios are `ref / new` (values
+below 1x mean the new lane is slower). Frame lanes vs references:
+`frame_parse_small` 2.34x (Ir 341 vs 713 = 2.09x), `frame_build_256` 5.57x
+(Ir 265 vs 993 = 3.75x), `text_utf8_1k` 2.91x (Ir 288 vs 672 = 2.33x),
+`text_utf8_64k` 2.18x (Ir 7848 vs 40992 = 5.22x), mask 7.74x/10.24x,
+`permessage_deflate_4k` 1.00x wall (Ir 46015 vs 43923, +4.8% vs direct zlib;
+zlib's DEFLATE+INFLATE core is ~95% of the Ir, so the wrapper is at the zlib
+floor). All frame-lane targets are met.
 
 Handshake lanes have no standalone uWS/libuvcpp handshake reference (both
 reference stacks integrate handshake parsing into their HTTP parser), so they
 are reported as absolute latency and Ir only: server parse+response generate
-4.01 us median / 28,211 Ir, client request generate+response parse 5.14 us /
-34,895 Ir.
+3.81 us median / 27,813 Ir, client request generate+response parse 4.94 us /
+34,895 Ir. These were not optimized further in this round; no cross-stack
+ratio is claimed.
 
-Connection-layer feature lanes do strictly more work than the raw frame
-parse/build lanes (arbitrary chunk buffering, fragmentation reassembly,
-incremental UTF-8, event queue/pinning, auto ping-pong/close, owned outbox
-copies): vs the frame lane they are 0.12x (`conn_echo_1k`), 0.10x
-(`conn_echo_64k`), 0.08x (`conn_fragment_64k`), 0.26x (`conn_ping_pong`) and
-0.26x (`conn_close`). Those are feature-overhead ratios, not failures against
-a reference feature layer; no 2x target applies to them and their gap is
-listed below. Compressed connection echo with context takeover is 1.17x faster
-and 40% lower Ir than no-context (111,014 vs 186,768 Ir). Streaming send with
-4 KiB chunks is 0.49x the one-shot 64 KiB send (two frames/events per stream
-and 16 sender writes) — it trades throughput for bounded per-call memory.
+Connection-layer changes in this round (single core arena allocation, raw
+state access, in-place unmask, zero-copy event spans, direct-input parse for
+complete uncompressed data frames, deferred single-frame outbox materialization
+and direct streaming/close outbox appends) reduced the connection lanes from
+the baseline of `results/baseline-bench-capi.txt`: `conn_echo_1k`
+1943.69 -> 213.41 ns (9.1x), `conn_echo_64k` 104,384.58 -> 6,964.25 ns
+(15.0x), `conn_fragment_64k` 158,000.74 -> 9,892.37 ns (16.0x),
+`conn_ping_pong` 444.19 -> 103.26 ns (4.3x), `conn_close`
+1310.04 -> 158.10 ns (8.3x), `stream_send_64k` 152,345.10 -> 10,884.40 ns
+(14.0x), `conn_pmd_takeover_4k` 30,522.09 -> 16,862.56 ns (1.81x) and
+`conn_pmd_noctx_4k` 34,669.64 -> 18,524.39 ns (1.87x). Ratios against the
+same-harness reference lanes are now 1.07x (`conn_echo_1k`), 1.41x
+(`conn_echo_64k`), 1.26x (`conn_fragment_64k`), 1.11x (`conn_ping_pong`),
+1.69x (`conn_close`), 1.09x/0.90x for takeover/no-context compressed echo
+(the two modes now both sit at the zlib compression/inflate floor and differ
+by ~10%) and 0.67x for streaming send vs one-shot (the one-shot path itself
+also got much faster). **The requested >=2x connection-lane multiple was not
+reached**: ping/echo/close/64 KiB copy-bound lanes retain 2-3 memory copies
+required by the API (copy into owned unmasked payload, copy out to caller),
+and the frame references perform the same data movement; `stream_send_64k`
+does 16 sender writes/four frames and remains below one-shot; the compressed
+lanes are zlib-bound. Ir tells the same story: `conn_echo_1k` 3345 vs 3216
+frame Ir, `conn_echo_64k` 146,129 vs 161,945, `conn_fragment_64k` 173,932 vs
+200,053, `conn_ping_pong` 1298 vs 2124, `conn_close` 2013 vs 4012. These are
+reported as honest misses/gaps rather than parity claims.
 
 The build/UTF-8/payload paths use the documented `bytes` handle layout to
 construct zero-copy string views over caller memory; no compiler/stdlib/
@@ -827,8 +875,10 @@ libuvcpp/HttpArena integration was modified or run.
 - Only Linux ELF x86-64 is built; Windows/macOS/arm64 depend on the toolchain.
 - The C ABI is sans-IO: it provides handshakes, the connection state machine
   and transport-agnostic feed/drain, but no sockets, TCP/TLS, HTTP server or
-  event loop. The connection layer's event/outbox copies make it slower per
-  message than raw frame parse/build; measured overhead is reported above.
+  event loop; `tests/e2e_transport.py` drives it over real Python sockets/TLS
+  loopback. Connection feature lanes retain higher cost than raw frame
+  parse/build for the API-required copies and events; measured ratios are
+  reported above.
 - `anws_parser_execute` copies the remaining call bytes into the parser
   staging handle and `anws_result` owns a payload copy; results never alias
   caller memory. The reusable `anws_ctx_feed` copies the input once per feed
@@ -842,9 +892,10 @@ libuvcpp/HttpArena integration was modified or run.
   than the bytes-handle AVX2 helper.
 - Compression messages are limited to 512 MiB per call (zlib `uInt` boundary);
   inflate output is bounded by `max_out` (64 MiB default); window bits 8 is
-  rejected by zlib/PMD constructors and negotiation (direct connection numeric
-  options map 8 to 9). Compression output pointers are valid only until the
-  next context call/free.
+  rejected by PMD/negotiation (server option 8 is rounded up to 9; direct
+  connection numeric options map 8 to 9; raw zlib context constructors clamp
+  to 9..15). Compression output pointers are valid only until the next context
+  call/free.
 - Arbitrary positive handles are not validated; corrupted/freed handles and
   mismatched pointer/length arguments are undefined behavior.
 - Multi-threaded runtime isolation (`dlmopen`/separate `.so` namespaces) is
