@@ -30,7 +30,7 @@
   (import "../src/deflate.anl"
     (only zlib_deflate_new zlib_deflate_free zlib_inflate_new zlib_inflate_free
           compress_message decompress_message compress_once decompress_once
-          deflate_into inflate_into))
+          deflate_into inflate_into deflate_default_level))
   (import "../src/handshake.anl"
     (only handshake_server handshake_server_opts handshake_client_request
           handshake_client_parse_opts))
@@ -799,6 +799,45 @@
     (bytes.free ph)
     (return (const unit)))
 
+  (fn test_deflate_levels
+    (params)
+    (ret unit)
+    (effects alloc abort)
+    (let payload (str.repeat "hello websocket compression level mapping " (const u64 16)))
+    ;; Default (-1) must match the library default level (3).
+    (let d1 (call zlib_deflate_new (const u32 15) (const i32 -1)))
+    (let c1 (call compress_message d1 payload))
+    (call zlib_deflate_free d1)
+    (let d2 (call zlib_deflate_new (const u32 15) (call deflate_default_level)))
+    (let c2 (call compress_message d2 payload))
+    (call zlib_deflate_free d2)
+    (call assert_eq_string c1 c2)
+    (call assert_true (gt (str.len c1) (const u64 0)))
+    ;; Explicit level 0 (stored) must produce a larger stream and still roundtrip.
+    (let d0 (call zlib_deflate_new (const u32 15) (const i32 0)))
+    (let c0 (call compress_message d0 payload))
+    (call zlib_deflate_free d0)
+    (call assert_true (gt (str.len c0) (str.len payload)))
+    (let i0 (call zlib_inflate_new (const u32 15)))
+    (let r0 (call decompress_message i0 c0 (const u64 4096)))
+    (call assert_eq_bool (get r0 ok) (const bool true))
+    (call assert_eq_string (get r0 data) payload)
+    (drop r0)
+    (call zlib_inflate_free i0)
+    ;; Highly compressible payload larger than the guessed direct-write capacity
+    ;; exercises decompress_message's context-buffer fallback.
+    (let bigp (str.repeat "A" (const u64 2048)))
+    (let db (call zlib_deflate_new (const u32 15) (const i32 -1)))
+    (let cb (call compress_message db bigp))
+    (call zlib_deflate_free db)
+    (let ib (call zlib_inflate_new (const u32 15)))
+    (let rb (call decompress_message ib cb (const u64 65536)))
+    (call assert_eq_bool (get rb ok) (const bool true))
+    (call assert_eq_string (get rb data) bigp)
+    (drop rb)
+    (call zlib_inflate_free ib)
+    (return (const unit)))
+
   (fn test_deflate_buf
     (params)
     (ret unit)
@@ -847,6 +886,7 @@
     (println "test_limits") (call test_limits)
     (println "test_inplace") (call test_inplace)
     (println "test_mask_aligned") (call test_mask_aligned)
+    (println "test_deflate_levels") (call test_deflate_levels)
     (println "test_deflate_buf") (call test_deflate_buf)
     (println "logic_test: ok")
     (return (const u32 0)))

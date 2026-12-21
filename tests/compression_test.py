@@ -2,6 +2,7 @@
 """permessage-deflate (RFC 7692) tests: negotiation params and wire roundtrips."""
 import os
 import sys
+import zlib
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from wslib import frame, frame_text, hx, run_cli, unhex
@@ -39,6 +40,25 @@ def parse_state(lines):
         if l.startswith("STATE "):
             return int(l.split()[1])
     return None
+
+
+def frame_payload(wire):
+    """Return the (unmasked) payload of a single-frame client->server message."""
+    b0, b1 = wire[0], wire[1]
+    pos = 2
+    n = b1 & 0x7F
+    if n == 126:
+        n = int.from_bytes(wire[2:4], "big")
+        pos = 4
+    elif n == 127:
+        n = int.from_bytes(wire[2:10], "big")
+        pos = 10
+    if b1 & 0x80:
+        key = wire[pos:pos + 4]
+        pos += 4
+        body = wire[pos:pos + n]
+        return bytes(x ^ key[i & 3] for i, x in enumerate(body))
+    return wire[pos:pos + n]
 
 
 def opt_args(deflate=True, cnc=True, snc=True, cwb=15, swb=15, frag=0, maxm=0, maxf=0):
@@ -90,6 +110,25 @@ def test_roundtrips():
     small = [b"hello", b"hello hello hello", b"", b"a" * 16, b"A" * 1024]
     ok, msg = roundtrip(small)
     check(ok, "text small/no-context: " + msg)
+    # External (Python/system zlib) decode of client compressed frames verifies
+    # the default level-3 raw DEFLATE stream and RFC 7692 00 00 ff ff tail.
+    ext_payloads = [b"external zlib interop payload " * 9, b"B" * 1024]
+    gen = run_cli(["open 1 1 " + opt_args()] +
+                  ["send-text 1 " + hx(p) for p in ext_payloads])
+    cflags = parse_frames(gen)
+    ext_ok = len(cflags) == len(ext_payloads)
+    for p, wire in zip(ext_payloads, cflags):
+        if not ext_ok:
+            break
+        try:
+            dec = zlib.decompressobj(-15)
+            out = dec.decompress(frame_payload(wire) + b"\x00\x00\xff\xff")
+            out += dec.flush()
+            if out != p:
+                ext_ok = False
+        except zlib.error:
+            ext_ok = False
+    check(ext_ok, "external zlib decodes default-level compressed frames")
     ok, msg = roundtrip(small, cnc=False, snc=False)
     check(ok, "text small/context-takeover: " + msg)
     ok, msg = roundtrip([bytes((i * 7) & 0xff for i in range(n)) for n in (1, 17, 257, 4096, 65536)], binary=True)

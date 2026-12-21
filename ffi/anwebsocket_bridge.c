@@ -90,12 +90,13 @@ typedef struct AnwsZInflate {
 int64_t anws_deflate_new(int64_t window_bits, int64_t level) {
   if (window_bits < 9) window_bits = 9;
   if (window_bits > 15) window_bits = 15;
-  if (level < 0 || level > 9) level = Z_DEFAULT_COMPRESSION;
+  if (level < 0 || level > 9) level = 3;
   AnwsZDeflate *c = (AnwsZDeflate *)calloc(1, sizeof(*c));
   if (!c) return 0;
   /* memLevel 4 keeps the hash tables cache-resident for small WebSocket
      messages: it is ~10% faster than zlib's default 8 with nearly identical
-     output sizes (only incompressible payloads grow by a few bytes). */
+     output sizes (only incompressible payloads grow by a few bytes).  The
+     AnLang wrapper maps negative levels to its fast default (level 3). */
   if (deflateInit2(&c->zs, (int)level, Z_DEFLATED, -(int)window_bits, 4,
                    Z_DEFAULT_STRATEGY) != Z_OK) {
     free(c);
