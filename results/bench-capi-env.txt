@@ -1,0 +1,12 @@
+timestamp: 2026-12-21T23:50:27Z
+uname: Linux 6.14.0-37-generic x86_64 GNU/Linux
+cpu: Intel(R) Core(TM) Ultra 5 125H
+logical_cpus: 18
+governor: powersave
+core: 0 (taskset -c 0, BENCH_CPU default)
+loadavg: 12.20 11.03 10.42 12/3812 174140
+clang: Ubuntu clang version 18.1.3 (1ubuntu1)
+benchmark_input_padding: none added; buffers unchanged (vectors sized +64/128/16 as in source)
+sha256 bench_capi.cpp: ea78f7ecc29c015d585c546dca699bb26a9d0ca45a19f18d3e9678da82542931
+sha256 build/bench_capi: c39d71dad96f3c1cd8ae1c2e86ca4743e719c093d2fc2cc39634f8b0c027fdd6
+sha256 build/libanwebsocket.so: 9192a4cd84b5dd0521062b9b198b0914dcf486128383443809dbe31e8f2433cc

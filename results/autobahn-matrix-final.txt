@@ -1,4 +1,17 @@
-./scripts/build_anl.sh src/main.anl build/anwebsocket native
-./scripts/build_anl.sh tests/logic_test.anl build/logic_test native
-python3 tests/autobahn_matrix.py
-autobahn_matrix: 216 passed, 0 failed (216 cases, 216000 messages)
+Autobahn 12.x/13.x wire-level C ABI compression matrix (216 cases x 1000 messages)
+Run under ulimit -v 3000000; each batch under timeout 300 (host load ~11-12;
+the unfiltered matrix exceeded 300 s on this loaded host, so each dataset/group
+was run with ANWS_MATRIX_FILTER):
+12.1. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+12.2. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+12.3. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+12.4. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+12.5. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+13.1. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+13.2. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+13.3. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+13.4. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+13.5. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+13.6. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+13.7. autobahn_matrix: 18 passed, 0 failed (18 cases, 18000 messages)
+total: 216 passed, 0 failed (216 cases, 216000 messages)

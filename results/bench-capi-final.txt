@@ -1,28 +1,28 @@
 C ABI microbenchmark: 3 passes x 9 rounds = 27 samples/lane, iterations inside harness, pinned_core=0
-host load start: 7.40 7.41 7.05 6/3429 4191169; end: 6.99 7.28 7.02 7/3434 4192310
+host load start: 11.00 10.82 10.27 9/3668 167062; end: 10.42 10.69 10.27 8/3640 170506
 anws = one-shot C ABI (copies + handle alloc/free); anws_ctx = reusable parser/UTF-8 context (one input copy per feed, no per-frame allocation); build row uses the allocation-free anws_build_frame fast path. ref = libuvcpp parser (mask/parse/build), uWebSockets isValidUtf8 (UTF-8), direct zlib level 3 memLevel 4 (deflate).
 
 ### Latency (median / min ns per operation)
 
 | workload | unit | old C ABI ns | new C ABI ns | ref ns | old ref/anws | new ref/new | anws Ir | new Ir | ref Ir | ref |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 62.06 / 50.51 | - | 455.16 / 389.14 | 7.33x | 7.33x | 411 | 411 | 2530 | uvcpp |
-| mask_unmask_64k | bytes | 2738.95 / 2394.86 | - | 28643.49 / 24084.12 | 10.46x | 10.46x | 18555 | 18555 | 155746 | uvcpp |
-| frame_parse_small | frames | 112.93 / 99.32 | 28.28 / 24.90 | 67.14 / 57.69 | 0.59x | 2.37x | 1411 | 341 | 713 | uvcpp |
-| frame_build_256 | frames | - | 19.49 / 16.75 | 107.63 / 92.14 | - | 5.52x | - | 265 | 993 | uvcpp |
-| text_utf8_1k | bytes | 19.13 / 16.79 | 20.65 / 16.83 | 58.52 / 51.38 | 3.06x | 2.83x | 273 | 288 | 672 | uws |
-| text_utf8_64k | bytes | 1216.16 / 1037.42 | 1206.30 / 1041.88 | 2679.82 / 2298.34 | 2.20x | 2.22x | 7833 | 7848 | 40992 | uws |
-| permessage_deflate_4k | messages | 7703.95 / 6839.48 | - | 7593.15 / 6688.30 | 0.99x | 0.99x | 46015 | 46015 | 43923 | zlib |
-| handshake_server | handshakes | - | 3806.73 / 3345.72 | - | - | - | - | 27813 | - | - |
-| handshake_client | handshakes | - | 4936.98 / 4345.50 | - | - | - | - | 34895 | - | - |
-| conn_echo_1k | messages | - | 213.41 / 181.00 | 229.09 / 197.13 | - | 1.07x | - | 3345 | 3216 | frame |
-| conn_echo_64k | messages | - | 6964.25 / 6081.74 | 9829.24 / 8440.52 | - | 1.41x | - | 146129 | 161945 | frame |
-| conn_fragment_64k | messages | - | 9892.37 / 8352.94 | 12495.52 / 10694.46 | - | 1.26x | - | 173932 | 200053 | frame |
-| conn_ping_pong | messages | - | 103.26 / 90.01 | 114.15 / 98.44 | - | 1.11x | - | 1298 | 2124 | frame |
-| conn_close | handshakes | - | 158.10 / 138.07 | 267.03 / 228.19 | - | 1.69x | - | 2013 | 4012 | frame |
-| conn_pmd_takeover_4k | messages | - | 16862.56 / 14422.14 | 18419.73 / 15984.36 | - | 1.09x | - | 103163 | 178572 | noctx |
-| conn_pmd_noctx_4k | messages | - | 18524.39 / 16170.73 | 16741.03 / 14578.68 | - | 0.90x | - | 178572 | 103163 | takeover |
-| stream_send_64k | messages | - | 10884.40 / 9462.76 | 7267.45 / 6176.25 | - | 0.67x | - | 186944 | 199857 | oneshot |
+| mask_unmask_1k | bytes | 63.11 / 48.22 | - | 539.67 / 489.70 | 8.55x | 8.55x | 411 | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 3925.76 / 2823.61 | - | 33880.64 / 29779.54 | 8.63x | 8.63x | 18555 | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 130.34 / 122.05 | 32.32 / 29.79 | 77.41 / 72.36 | 0.59x | 2.40x | 1411 | 341 | 713 | uvcpp |
+| frame_build_256 | frames | - | 22.28 / 19.97 | 124.01 / 115.93 | - | 5.57x | - | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 22.42 / 20.10 | 28.01 / 21.06 | 69.21 / 62.55 | 3.09x | 2.47x | 273 | 288 | 672 | uws |
+| text_utf8_64k | bytes | 1442.84 / 1267.80 | 1445.07 / 1257.79 | 3239.38 / 2773.25 | 2.25x | 2.24x | 7833 | 7848 | 40992 | uws |
+| permessage_deflate_4k | messages | 8892.89 / 8186.55 | - | 8791.80 / 8069.50 | 0.99x | 0.99x | 46015 | 46015 | 43923 | zlib |
+| handshake_server | handshakes | - | 4409.81 / 4149.25 | - | - | - | - | 27813 | - | - |
+| handshake_client | handshakes | - | 5816.27 / 5291.80 | - | - | - | - | 34895 | - | - |
+| conn_echo_1k | messages | - | 179.04 / 165.92 | 249.81 / 227.31 | - | 1.40x | - | 1633 | 3216 | frame |
+| conn_echo_64k | messages | - | 7406.81 / 6213.54 | 11156.91 / 10328.51 | - | 1.51x | - | 33587 | 161945 | frame |
+| conn_fragment_64k | messages | - | 10521.49 / 9266.10 | 14488.79 / 13074.91 | - | 1.38x | - | 88536 | 200053 | frame |
+| conn_ping_pong | messages | - | 72.74 / 66.82 | 134.78 / 121.08 | - | 1.85x | - | 859 | 2124 | frame |
+| conn_close | handshakes | - | 174.66 / 142.78 | 315.24 / 280.88 | - | 1.80x | - | 1772 | 4012 | frame |
+| conn_pmd_takeover_4k | messages | - | 20780.42 / 17114.65 | 18344.04 / 16006.33 | - | 0.88x | - | 96690 | 154364 | noctx |
+| conn_pmd_noctx_4k | messages | - | 18090.85 / 16064.50 | 18362.94 / 17145.76 | - | 1.02x | - | 154364 | 96690 | takeover |
+| stream_send_64k | messages | - | 8408.97 / 7849.64 | 8142.83 / 7655.43 | - | 0.97x | - | 129556 | 142756 | oneshot |
 
 Ir: Callgrind Ir per operation with LD_BIND_NOW=1 inside the measured helper (parse: 64-frame block / 64; deflate/conn_pmd: 10 calls / 10 and handshake: 5000 calls / 5000 to exclude one-time lazy init).
 
@@ -30,20 +30,20 @@ Ir: Callgrind Ir per operation with LD_BIND_NOW=1 inside the measured helper (pa
 
 | workload | unit | old ref/anws | new ref/new | target |
 | --- | --- | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 7.33x | 7.33x | PASS |
-| mask_unmask_64k | bytes | 10.46x | 10.46x | PASS |
-| frame_parse_small | frames | 0.59x | 2.37x | PASS |
-| frame_build_256 | frames | - | 5.52x | PASS |
-| text_utf8_1k | bytes | 3.06x | 2.83x | PASS |
-| text_utf8_64k | bytes | 2.20x | 2.22x | PASS |
+| mask_unmask_1k | bytes | 8.55x | 8.55x | PASS |
+| mask_unmask_64k | bytes | 8.63x | 8.63x | PASS |
+| frame_parse_small | frames | 0.59x | 2.40x | PASS |
+| frame_build_256 | frames | - | 5.57x | PASS |
+| text_utf8_1k | bytes | 3.09x | 2.47x | PASS |
+| text_utf8_64k | bytes | 2.25x | 2.24x | PASS |
 | permessage_deflate_4k | messages | 0.99x | 0.99x | PASS |
 | handshake_server | handshakes | - | - | n/a (no reference lane; measured with Ir) |
 | handshake_client | handshakes | - | - | n/a (no reference lane; measured with Ir) |
-| conn_echo_1k | messages | - | 1.07x | info (feature-layer lane, ref=frame) |
-| conn_echo_64k | messages | - | 1.41x | info (feature-layer lane, ref=frame) |
-| conn_fragment_64k | messages | - | 1.26x | info (feature-layer lane, ref=frame) |
-| conn_ping_pong | messages | - | 1.11x | info (feature-layer lane, ref=frame) |
-| conn_close | handshakes | - | 1.69x | info (feature-layer lane, ref=frame) |
-| conn_pmd_takeover_4k | messages | - | 1.09x | info (feature-layer lane, ref=noctx) |
-| conn_pmd_noctx_4k | messages | - | 0.90x | info (feature-layer lane, ref=takeover) |
-| stream_send_64k | messages | - | 0.67x | info (feature-layer lane, ref=oneshot) |
+| conn_echo_1k | messages | - | 1.40x | info (feature-layer lane, ref=frame) |
+| conn_echo_64k | messages | - | 1.51x | info (feature-layer lane, ref=frame) |
+| conn_fragment_64k | messages | - | 1.38x | info (feature-layer lane, ref=frame) |
+| conn_ping_pong | messages | - | 1.85x | info (feature-layer lane, ref=frame) |
+| conn_close | handshakes | - | 1.80x | info (feature-layer lane, ref=frame) |
+| conn_pmd_takeover_4k | messages | - | 0.88x | info (feature-layer lane, ref=noctx) |
+| conn_pmd_noctx_4k | messages | - | 1.02x | info (feature-layer lane, ref=takeover) |
+| stream_send_64k | messages | - | 0.97x | info (feature-layer lane, ref=oneshot) |

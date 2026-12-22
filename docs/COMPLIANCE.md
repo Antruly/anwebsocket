@@ -292,15 +292,17 @@ and auto-reply bytes; the same sessions are replayed through `recv-bytes`.
 `tests/fuzz_test.py` runs random/mutated/valid streams (9 checks, 2930
 streams). `tests/logic_test.anl` exercises the AnLang API directly, including
 streaming send, streaming inflate/send chunks, CSPRNG keys/mask override,
-pause/resume and close timeout. `tests/conn_extra_test.py` adds 21
-connection-layer streaming/compression-bomb/close/window-bits checks.
+pause/resume and close timeout. `tests/conn_extra_test.py` adds 61
+connection-layer streaming/compression-bomb/close/window-bits, direct-path
+inline reuse/control/close/error, large streaming compaction and no-context
+multi-message checks.
 `tests/e2e_transport.py` drives both C ABI connection endpoints over real
 loopback TCP and TLS sockets (16 checks: Upgrade handshake, compressed large
 echo, 40 KiB streaming binary echo, ping/pong, close) with Python supplying
 only the transport; the library itself remains sans-IO. `build/logic_test` and
 `build/capi_c_smoke` pass under Valgrind memcheck (`--leak-check=no
---error-exitcode=99`, no invalid accesses); an `anws_close_parse` lifetime
-bug was found and fixed. An ASan-instrumented library build is not part of
+--error-exitcode=99`, no invalid accesses; re-run after the connection fast
+paths with 0 errors); an `anws_close_parse` lifetime bug was found and fixed. An ASan-instrumented library build is not part of
 this toolchain; memcheck covers the native checks.
 
 ## 7. Known limitations and non-goals

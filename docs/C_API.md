@@ -727,12 +727,16 @@ the target process.
   `build/capi_c_smoke` reports no invalid reads/writes (an `anws_close_parse`
   use-after-free found this way was fixed).
 - Extra connection/streaming/security coverage in `tests/conn_extra_test.py`
-  (21 checks): compressed streaming takeover/no-context at 112 KiB with
+  (61 checks): compressed streaming takeover/no-context at 112 KiB with
   incremental fragments, streaming compressed bomb rejected by `max_message`,
   two messages in one feed, interleaved ping during fragmented message,
   invalid UTF-8 across fragments, multi-offer window-bit fallback, window-bit
   8 policy, CSPRNG mask-key variation and deferred outbox size/too-small
-  preservation.
+  preservation; direct-path inline-arena reuse with queued events detached,
+  direct frame + partial-tail fallback, direct ping/pong/close and close_sent
+  close replies, direct invalid-UTF-8/close errors, 150 KiB streamed roundtrip
+  across the 64 KiB in-place pending compaction threshold, and no-context pmd
+  independent multi-message decode/echo.
 - Real loopback transport coverage in `tests/e2e_transport.py` (16 checks):
   both ends of the C ABI connection layer driven over real `127.0.0.1` TCP
   sockets and over TLS (Python `ssl` around the same sockets), including
@@ -775,8 +779,12 @@ connection echo with context takeover vs no-takeover, and streaming send
 (4 KiB chunks) vs one-shot 64 KiB send, each compared with a matching
 frame-layer or alternate-mode lane in the same harness. The reported run used
 `PASSES=3 ROUNDS=9` (27 samples per lane, alternating order), `taskset -c 0`,
-median/min ns per operation; host load average was `7.40 7.41 7.05` at start
-and `6.99 7.28 7.02` at end. Ir is collected with Callgrind
+median/min ns per operation; host load average was `11.00 10.82 10.27` at
+start and `10.42 10.69 10.27` at end (`powersave` governor, pinned core 0;
+concurrent host load inflates absolute wall times, so same-run ratios and Ir
+are the primary signals; raw samples and environment/hash metadata are in
+`results/bench-capi-raw.json`, `results/bench-capi-raw.csv` and
+`results/bench-capi-env.txt`). Ir is collected with Callgrind
 `--collect-atstart=no --toggle-collect=<measured helper>` and `LD_BIND_NOW=1`
 (parse: one 64-frame block divided by 64; deflate/connection-pmd: 10 calls
 divided by 10 and handshake: 5000 calls divided by 5000 to exclude one-time
@@ -803,66 +811,80 @@ PLT/context setup) is retained for comparison:
 
 | workload | unit | old/anws median/min ns | new median/min ns | ref median/min ns | old ref/anws | new ref/new | new Ir | ref Ir | ref |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| mask_unmask_1k | bytes | 62.06 / 50.51 | - | 455.16 / 389.14 | 7.33x | 7.33x | 411 | 2530 | uvcpp |
-| mask_unmask_64k | bytes | 2738.95 / 2394.86 | - | 28643.49 / 24084.12 | 10.46x | 10.46x | 18555 | 155746 | uvcpp |
-| frame_parse_small | frames | 112.93 / 99.32 | 28.28 / 24.90 | 67.14 / 57.69 | 0.59x | 2.37x | 341 | 713 | uvcpp |
-| frame_build_256 | frames | - | 19.49 / 16.75 | 107.63 / 92.14 | - | 5.52x | 265 | 993 | uvcpp |
-| text_utf8_1k | bytes | 19.13 / 16.79 | 20.65 / 16.83 | 58.52 / 51.38 | 3.06x | 2.83x | 288 | 672 | uws |
-| text_utf8_64k | bytes | 1216.16 / 1037.42 | 1206.30 / 1041.88 | 2679.82 / 2298.34 | 2.20x | 2.22x | 7848 | 40992 | uws |
-| permessage_deflate_4k | messages | 7703.95 / 6839.48 | - | 7593.15 / 6688.30 | 0.99x | 0.99x | 46015 | 43923 | zlib |
-| handshake_server | handshakes | - | 3806.73 / 3345.72 | - | - | - | 27813 | - | - |
-| handshake_client | handshakes | - | 4936.98 / 4345.50 | - | - | - | 34895 | - | - |
-| conn_echo_1k | messages | - | 213.41 / 181.00 | 229.09 / 197.13 | - | 1.07x | 3345 | 3216 | frame |
-| conn_echo_64k | messages | - | 6964.25 / 6081.74 | 9829.24 / 8440.52 | - | 1.41x | 146129 | 161945 | frame |
-| conn_fragment_64k | messages | - | 9892.37 / 8352.94 | 12495.52 / 10694.46 | - | 1.26x | 173932 | 200053 | frame |
-| conn_ping_pong | messages | - | 103.26 / 90.01 | 114.15 / 98.44 | - | 1.11x | 1298 | 2124 | frame |
-| conn_close | handshakes | - | 158.10 / 138.07 | 267.03 / 228.19 | - | 1.69x | 2013 | 4012 | frame |
-| conn_pmd_takeover_4k | messages | - | 16862.56 / 14422.14 | 18419.73 / 15984.36 | - | 1.09x | 103163 | 178572 | noctx |
-| conn_pmd_noctx_4k | messages | - | 18524.39 / 16170.73 | 16741.03 / 14578.68 | - | 0.90x | 178572 | 103163 | takeover |
-| stream_send_64k | messages | - | 10884.40 / 9462.76 | 7267.45 / 6176.25 | - | 0.67x | 186944 | 199857 | oneshot |
+| mask_unmask_1k | bytes | 63.11 / 48.22 | - | 539.67 / 489.70 | 8.55x | 8.55x | 411 | 2530 | uvcpp |
+| mask_unmask_64k | bytes | 3925.76 / 2823.61 | - | 33880.64 / 29779.54 | 8.63x | 8.63x | 18555 | 155746 | uvcpp |
+| frame_parse_small | frames | 130.34 / 122.05 | 32.32 / 29.79 | 77.41 / 72.36 | 0.59x | 2.40x | 341 | 713 | uvcpp |
+| frame_build_256 | frames | - | 22.28 / 19.97 | 124.01 / 115.93 | - | 5.57x | 265 | 993 | uvcpp |
+| text_utf8_1k | bytes | 22.42 / 20.10 | 28.01 / 21.06 | 69.21 / 62.55 | 3.09x | 2.47x | 288 | 672 | uws |
+| text_utf8_64k | bytes | 1442.84 / 1267.80 | 1445.07 / 1257.79 | 3239.38 / 2773.25 | 2.25x | 2.24x | 7848 | 40992 | uws |
+| permessage_deflate_4k | messages | 8892.89 / 8186.55 | - | 8791.80 / 8069.50 | 0.99x | 0.99x | 46015 | 43923 | zlib |
+| handshake_server | handshakes | - | 4409.81 / 4149.25 | - | - | - | 27813 | - | - |
+| handshake_client | handshakes | - | 5816.27 / 5291.80 | - | - | - | 34895 | - | - |
+| conn_echo_1k | messages | - | 179.04 / 165.92 | 249.81 / 227.31 | - | 1.40x | 1633 | 3216 | frame |
+| conn_echo_64k | messages | - | 7406.81 / 6213.54 | 11156.91 / 10328.51 | - | 1.51x | 33587 | 161945 | frame |
+| conn_fragment_64k | messages | - | 10521.49 / 9266.10 | 14488.79 / 13074.91 | - | 1.38x | 88536 | 200053 | frame |
+| conn_ping_pong | messages | - | 72.74 / 66.82 | 134.78 / 121.08 | - | 1.85x | 859 | 2124 | frame |
+| conn_close | handshakes | - | 174.66 / 142.78 | 315.24 / 280.88 | - | 1.80x | 1772 | 4012 | frame |
+| conn_pmd_takeover_4k | messages | - | 20780.42 / 17114.65 | 18344.04 / 16006.33 | - | 0.88x | 96690 | 154364 | noctx |
+| conn_pmd_noctx_4k | messages | - | 18090.85 / 16064.50 | 18362.94 / 17145.76 | - | 1.02x | 154364 | 96690 | takeover |
+| stream_send_64k | messages | - | 8408.97 / 7849.64 | 8142.83 / 7655.43 | - | 0.97x | 129556 | 142756 | oneshot |
 
-Raw output is kept in `results/bench-capi-final.txt` (baseline before this
-round in `results/baseline-bench-capi.txt`). Ratios are `ref / new` (values
-below 1x mean the new lane is slower). Frame lanes vs references:
-`frame_parse_small` 2.34x (Ir 341 vs 713 = 2.09x), `frame_build_256` 5.57x
-(Ir 265 vs 993 = 3.75x), `text_utf8_1k` 2.91x (Ir 288 vs 672 = 2.33x),
-`text_utf8_64k` 2.18x (Ir 7848 vs 40992 = 5.22x), mask 7.74x/10.24x,
-`permessage_deflate_4k` 1.00x wall (Ir 46015 vs 43923, +4.8% vs direct zlib;
-zlib's DEFLATE+INFLATE core is ~95% of the Ir, so the wrapper is at the zlib
-floor). All frame-lane targets are met.
+Raw output is kept in `results/bench-capi-final.txt`, with 27-sample raw data
+in `results/bench-capi-raw.json` / `results/bench-capi-raw.csv` and
+environment/CPU/build hashes in `results/bench-capi-env.txt` (host load
+`11.00 10.82 10.27` -> `10.42 10.69 10.27`, `powersave` governor, pinned core
+0; the concurrent load inflates absolute wall times compared with the earlier
+quieter report, so same-run reference ratios and Callgrind Ir are the primary
+signals). Ratios are `ref / new` (below 1x means the new lane is slower).
+Frame lanes vs references: `frame_parse_small` 2.40x (Ir 341 vs 713 = 2.09x),
+`frame_build_256` 5.57x (Ir 265 vs 993 = 3.75x), `text_utf8_1k` 2.47x
+(Ir 288 vs 672 = 2.33x), `text_utf8_64k` 2.24x (Ir 7848 vs 40992 = 5.22x),
+mask 8.55x/8.63x, `permessage_deflate_4k` 0.99x wall (Ir 46015 vs 43923,
++4.8% vs direct zlib; zlib's DEFLATE+INFLATE core is ~95% of the Ir, at the
+zlib floor). All frame-lane targets are met.
 
 Handshake lanes have no standalone uWS/libuvcpp handshake reference (both
 reference stacks integrate handshake parsing into their HTTP parser), so they
 are reported as absolute latency and Ir only: server parse+response generate
-3.81 us median / 27,813 Ir, client request generate+response parse 4.94 us /
-34,895 Ir. These were not optimized further in this round; no cross-stack
-ratio is claimed.
+4.41 us median / 27,813 Ir, client request generate+response parse 5.82 us /
+34,895 Ir. No cross-stack ratio is claimed.
 
-Connection-layer changes in this round (single core arena allocation, raw
-state access, in-place unmask, zero-copy event spans, direct-input parse for
-complete uncompressed data frames, deferred single-frame outbox materialization
-and direct streaming/close outbox appends) reduced the connection lanes from
-the baseline of `results/baseline-bench-capi.txt`: `conn_echo_1k`
-1943.69 -> 213.41 ns (9.1x), `conn_echo_64k` 104,384.58 -> 6,964.25 ns
-(15.0x), `conn_fragment_64k` 158,000.74 -> 9,892.37 ns (16.0x),
-`conn_ping_pong` 444.19 -> 103.26 ns (4.3x), `conn_close`
-1310.04 -> 158.10 ns (8.3x), `stream_send_64k` 152,345.10 -> 10,884.40 ns
-(14.0x), `conn_pmd_takeover_4k` 30,522.09 -> 16,862.56 ns (1.81x) and
-`conn_pmd_noctx_4k` 34,669.64 -> 18,524.39 ns (1.87x). Ratios against the
-same-harness reference lanes are now 1.07x (`conn_echo_1k`), 1.41x
-(`conn_echo_64k`), 1.26x (`conn_fragment_64k`), 1.11x (`conn_ping_pong`),
-1.69x (`conn_close`), 1.09x/0.90x for takeover/no-context compressed echo
-(the two modes now both sit at the zlib compression/inflate floor and differ
-by ~10%) and 0.67x for streaming send vs one-shot (the one-shot path itself
-also got much faster). **The requested >=2x connection-lane multiple was not
-reached**: ping/echo/close/64 KiB copy-bound lanes retain 2-3 memory copies
-required by the API (copy into owned unmasked payload, copy out to caller),
-and the frame references perform the same data movement; `stream_send_64k`
-does 16 sender writes/four frames and remains below one-shot; the compressed
-lanes are zlib-bound. Ir tells the same story: `conn_echo_1k` 3345 vs 3216
-frame Ir, `conn_echo_64k` 146,129 vs 161,945, `conn_fragment_64k` 173,932 vs
-200,053, `conn_ping_pong` 1298 vs 2124, `conn_close` 2013 vs 4012. These are
-reported as honest misses/gaps rather than parity claims.
+Connection-layer changes in this round (direct one-pass frame pump, fused
+chunked copy/unmask via `bytes.xor_pattern_unchecked` with a scratch pattern
+in the core arena, inline payload arena, ASCII fast-path UTF-8 checks, batched
+event records with inlined tail capacity, raw C-ABI event polling, packed
+outbox descriptor, chunked copy paths, in-place streaming pending compaction,
+direct control/close processing and reset-based no-context zlib stream reuse)
+reduce Ir per operation vs the previous round: `conn_echo_1k` 3345 -> 1633
+(2.05x lower), `conn_echo_64k` 146,129 -> 33,587 (4.35x), `conn_fragment_64k`
+173,932 -> 88,536 (1.96x), `conn_ping_pong` 1298 -> 859 (1.51x), `conn_close`
+2013 -> 1772 (1.14x), `stream_send_64k` 186,944 -> 129,556 (1.44x), takeover
+103,163 -> 96,690 (1.07x) and no-context 178,572 -> 154,364 (1.16x). Same-run
+wall ratios vs references are 1.40x/1.51x/1.38x/1.85x/1.80x for
+echo1k/echo64/fragment/ping/close, 0.88x/1.02x for takeover/no-context
+(alternate-mode references are reciprocal by construction) and 0.97x for
+streaming vs one-shot.
+
+**The requested >=2x connection-lane wall multiple was not reached** for
+echo/fragment/ping/close. Those lanes require an owned unmasked payload copy
+plus the caller outbox copy, and the frame references perform the same copies;
+the connection work reduces to per-event/parser/allocator overhead. Ir ratios
+reach 2x for echo64/fragment/ping/close (echo1k 1.97x), but wall ratios remain
+1.38x-1.85x. Fusing copy+XOR into one vector pass would remove one memory pass,
+but AnLang's raw-pointer contract forbids `noalias`, so user loops lower to
+scalar word loops; the vectorized primitives `bytes.copy_from_str_unchecked`
+and `bytes.xor_pattern_unchecked` act on one buffer at a time (two passes).
+Compressed lanes are zlib-bound: the lane 6 one-roundtrip floor is 46,015 Ir,
+so two roundtrips floor at 92,030 Ir; takeover is 96,690 Ir (1.05x floor) and
+no-context 154,364 Ir because no-context deflate/inflate must reset stream
+state (hash-table reset) per message and independently recompress each
+message; both wall modes are ~18-21 us, near 2x the lane 6 8.89 us floor.
+`stream_send_64k` performs the same three 64 KiB copies as one-shot send and
+now has lower Ir (129,556 vs 142,756) with comparable wall (0.97x); a
+streaming message cannot be 2x faster than one-shot send through the same
+copy path. These are reported as honest misses/gaps rather than parity
+claims. Raw samples, environment/CPU/hash metadata and test output are kept
+in `results/`.
 
 The build/UTF-8/payload paths use the documented `bytes` handle layout to
 construct zero-copy string views over caller memory; no compiler/stdlib/

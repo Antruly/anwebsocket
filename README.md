@@ -340,7 +340,7 @@ Latest local run (`make build` and the Python suites):
 | `tests/fuzz_test.py` | 9 checks passed, 0 failed (2930 random/mutated/valid streams) |
 | `tests/capi_smoke.py` | 953 passed, 0 failed (C ABI via ctypes; connection layer, reusable contexts, incremental inflate; 181 ported Autobahn/vector cases) |
 | `tests/capi_c_smoke.c` | 145 checks PASS (C11 link/ABI smoke incl. handshake/connection/streaming) |
-| `tests/conn_extra_test.py` | 21 passed, 0 failed (streaming PMD takeover/no-context, compression bomb cap, direct multi-message feed, interleaved ping, invalid UTF-8 fragments, multi-offer/window-bits 8, CSPRNG mask keys, deferred outbox) |
+| `tests/conn_extra_test.py` | 61 passed, 0 failed (streaming PMD takeover/no-context, compression bomb cap, direct multi-message feed, interleaved ping, invalid UTF-8 fragments, multi-offer/window-bits 8, CSPRNG mask keys, deferred outbox, inline-arena reuse/tail fallback, direct control/close/errors, 150 KiB streamed roundtrip, no-context multi-message pmd) |
 | `tests/e2e_transport.py` | 16 passed, 0 failed (real loopback `127.0.0.1` TCP and TLS: handshake, compressed echo, streaming binary echo, ping/pong, close) |
 
 `make capi-test` covers the two C API suites; `make conn-extra-test` and
@@ -389,20 +389,24 @@ reusable-context C calls through `libanwebsocket.so` with libuvcpp's own
 parser, uWebSockets UTF-8 validation, direct zlib, and same-harness frame/
 alternate-mode references, including handshake, connection echo/fragmented/
 ping/close, compressed context-takeover vs no-takeover and streaming send.
-In the 3x9-round run on core 0 (host load ~7.0-7.4), the frame/reference lanes are
-2.37x libuvcpp for `frame_parse_small`, 5.52x for `frame_build_256`, 2.83x
-uWebSockets for `text_utf8_1k`, 2.22x for `text_utf8_64k`, 7.33x/10.46x for
-mask and 0.99x wall time for `permessage_deflate_4k` (zlib floor). Handshake
-lanes have no standalone uWS/libuvcpp reference and report absolute latency/
-Ir (3.81 us / 4.94 us). Connection-layer lanes improved 4.3x-16.0x over the
-previous baseline (`conn_echo_1k` 213 ns, `conn_echo_64k` 6.96 us,
-`conn_fragment_64k` 9.89 us, `conn_ping_pong` 103 ns, `conn_close` 158 ns,
-`stream_send_64k` 10.9 us, compression takeover/no-context 16.9/18.5 us);
-ratios vs same-harness references are 1.07x/1.41x/1.26x/1.11x/1.69x,
-1.09x/0.90x and 0.67x for streaming send vs one-shot. The requested >=2x
-connection-lane multiple was **not** reached; the remaining copies, event
-polling and zlib costs are reported honestly in [docs/C_API.md](docs/C_API.md)
-and [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+In the 3x9-round run on core 0 (host load 11.00-10.27, `powersave`
+governor; absolute times inflated by concurrent load), the frame/reference
+lanes are 2.40x libuvcpp for `frame_parse_small`, 5.57x for `frame_build_256`,
+2.47x uWebSockets for `text_utf8_1k`, 2.24x for `text_utf8_64k`, 8.55x/8.63x
+for mask and 0.99x wall time for `permessage_deflate_4k` (zlib floor).
+Handshake lanes have no standalone uWS/libuvcpp reference and report absolute
+latency/Ir (4.41 us / 5.82 us). Connection-layer lanes improved Ir 2.05x
+(echo1k, 3345 -> 1633), 4.35x (echo64, 146,129 -> 33,587), 1.96x (fragment,
+173,932 -> 88,536), 1.51x (ping, 1298 -> 859), 1.14x (close, 2013 -> 1772),
+1.44x (stream, 186,944 -> 129,556), 1.07x/1.16x (compressed takeover/noctx);
+same-run wall ratios vs references are 1.40x/1.51x/1.38x/1.85x/1.80x for
+echo1k/echo64/fragment/ping/close, 0.88x/1.02x for takeover/noctx (reciprocal
+alternate-mode references) and 0.97x for streaming vs one-shot. The requested
+>=2x connection-lane wall multiple was **not** reached for the copy-bound
+lanes and is mathematically impossible for both reciprocal pmd mode rows or
+for streaming vs the same-copy one-shot path; evidence is reported honestly
+in [docs/C_API.md](docs/C_API.md) and [docs/BENCHMARKS.md](docs/BENCHMARKS.md),
+with raw JSON/CSV and environment/CPU/hash metadata in `results/`.
 See the full table, host load, Ir, connection ratios and copy semantics in
 [docs/C_API.md](docs/C_API.md).
 

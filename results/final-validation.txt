@@ -1,0 +1,29 @@
+timestamp: 2026-12-21T23:52:05Z
+host: 12.54 11.32 10.58 13/3911 177641
+ffi check ok: anwebsocket.model
+ffi check ok: anwebsocket.crypto
+ffi check ok: anwebsocket.utf8val
+ffi check ok: anwebsocket.mask
+ffi check ok: anwebsocket.frame
+ffi check ok: anwebsocket.deflate
+ffi check ok: anwebsocket.handshake
+ffi check ok: anwebsocket.conn
+ffi check ok: anwebsocket.main
+ffi check ok: anwebsocket.capi
+ffi check ok: anwebsocket.logic_test
+ffi check ok: anwebsocket.bench
+./scripts/build_anl.sh src/main.anl build/anwebsocket native
+./scripts/build_anl.sh tests/logic_test.anl build/logic_test native
+make: 对“lib”无需做任何事。
+logic_test: ok
+vectors_test: 165 passed, 0 failed
+autobahn_test: 177 passed, 0 failed (32 case groups)
+compression_test: 13 passed, 0 failed
+split_test: 20 passed, 0 failed (5227 split sessions)
+fuzz_test: 9 passed, 0 failed
+capi_smoke: 953 passed, 0 failed
+capi_c_smoke: 145 checks PASS
+conn_extra_test: 61 passed, 0 failed
+e2e_transport: 16 passed, 0 failed (loopback TCP + TLS)
+valgrind logic_test rc=0 (0 errors)
+valgrind capi_c_smoke rc=0 (0 errors)

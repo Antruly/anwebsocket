@@ -288,7 +288,7 @@ free <slot>
 | `tests/fuzz_test.py` | 9 项检查通过，0 失败（2930 条随机/变异/合法流） |
 | `tests/capi_smoke.py` | 953 通过，0 失败（ctypes 调 C ABI；连接层、可复用上下文、增量解压与 181 个移植用例） |
 | `tests/capi_c_smoke.c` | 145 项检查通过（C11 链接/ABI smoke，含握手/连接/流式发送） |
-| `tests/conn_extra_test.py` | 21 通过，0 失败（流式压缩 takeover/no-context、压缩炸弹上限、单次 feed 多消息、分片间 ping、跨分片非法 UTF-8、多 offer/window bits 8、CSPRNG 掩码键、延迟 outbox） |
+| `tests/conn_extra_test.py` | 61 通过，0 失败（流式压缩 takeover/no-context、压缩炸弹上限、单次 feed 多消息、分片间 ping、跨分片非法 UTF-8、多 offer/window bits 8、CSPRNG 掩码键、延迟 outbox、内联 arena 复用/尾部分片回退、直接控制帧/关闭/错误、150 KiB 流式往返、no-context 多消息 pmd） |
 | `tests/e2e_transport.py` | 16 通过，0 失败（真实回环 127.0.0.1 TCP 与 TLS：握手、压缩回显、流式二进制回显、ping/pong、关闭） |
 
 RFC 条款映射、Autobahn 覆盖细节、协商语义和已知限制（已尝试上游 Autobahn
@@ -326,16 +326,19 @@ RSS 均低于 uWS，详见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 另有独立的 C ABI 微基准（`make bench-capi`），对比一次性与可复用上下文
 C 调用、libuvcpp 自有解析器、uWebSockets UTF-8 校验、直接 zlib，以及同源帧层/
 模式参考，并新增握手、连接层 echo/分片/ping/close、压缩 takeover vs no-takeover
-与流式发送负载。3×9 轮核心 0 绑核结果（宿主负载约 7.0–7.4）：帧层相对参考为
-`frame_parse_small` 2.37×、`frame_build_256` 5.52×、`text_utf8_1k` 2.83×、
-`text_utf8_64k` 2.22×，掩码 7.33×/10.46×，`permessage_deflate_4k` 0.99×
-（zlib 物理地板）。握手没有独立 uWS/libuvcpp 参考，报告绝对延迟/Ir（3.81 us /
-4.94 us）；连接层本次相对基线提升 4.3×–16.0×（conn_echo_1k 213 ns、
-conn_echo_64k 6.96 us、conn_fragment_64k 9.89 us、conn_ping_pong 103 ns、
-conn_close 158 ns、stream_send_64k 10.9 us、压缩 takeover/noctx
-16.9/18.5 us），相对同源参考为 1.07×/1.41×/1.26×/1.11×/1.69×、压缩
-1.09×/0.90×、流式 vs 一次性 0.67×；要求的连接层 ≥2× 未达到，剩余拷贝、
-事件轮询与 zlib 成本如实记录于 [docs/C_API.md](docs/C_API.md) 与
+与流式发送负载。3×9 轮核心 0 绑核结果（宿主负载 11.00–10.27，`powersave`，
+并发负载抬高绝对耗时）：帧层相对参考为 `frame_parse_small` 2.40×、
+`frame_build_256` 5.57×、`text_utf8_1k` 2.47×、`text_utf8_64k` 2.24×，
+掩码 8.55×/8.63×，`permessage_deflate_4k` 0.99×（zlib 物理地板）。握手没有
+独立 uWS/libuvcpp 参考，报告绝对延迟/Ir（4.41 us / 5.82 us）；连接层 Ir
+下降：echo1k 3345→1633（2.05×）、echo64 146,129→33,587（4.35×）、fragment
+173,932→88,536（1.96×）、ping 1298→859（1.51×）、close 2013→1772（1.14×）、
+stream 186,944→129,556（1.44×）、压缩 takeover/noctx 1.07×/1.16×；同轮墙钟
+相对参考为 1.40×/1.51×/1.38×/1.85×/1.80×（echo1k/echo64/fragment/ping/close）、
+压缩 0.88×/1.02×（两个模式互为参考，比例互逆）、流式 vs 一次性 0.97×。
+要求的连接层 ≥2× 墙钟对拷贝受限 lane 未达到，对互逆的压缩两行及流式 vs
+同拷贝一次性路径不可能同时成立；原始 JSON/CSV 与环境/CPU/hash 证据保存在
+`results/`，详见 [docs/C_API.md](docs/C_API.md) 与
 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
 
 ## 贡献与许可

@@ -22,13 +22,37 @@ Commits; while pre-1.0, releases increment the minor version.
   connection handle reuses the core handle (no separate carrier allocation).
   `ws_conn`/`anws_conn` event payload/reason spans are valid until the next
   feed/materializing poll/free.
-- Connection-layer tests: `tests/conn_extra_test.py` (21 checks: streaming
+- Connection-layer fast paths: direct one-pass input pump handling complete
+  data/continuation/control frames, fused chunked copy/unmask via
+  `bytes.xor_pattern_unchecked` with a core-arena scratch pattern, inline
+  payload arena for complete single frames, ASCII fast-path UTF-8 checks,
+  batched event records with an inlined tail-capacity check, raw C-ABI event
+  polling with direct span resolution, packed outbox descriptors, chunked
+  copy paths, direct ping/pong/close processing, in-place streaming
+  pending-buffer compaction (64 KiB threshold), and reset-based no-context
+  zlib stream reuse (`deflate_reset`/`inflate_reset` bridge helpers plus
+  raw-span inflate helpers). Callgrind Ir per operation drops 2.05x for
+  `conn_echo_1k`, 4.35x for `conn_echo_64k`, 1.96x for `conn_fragment_64k`,
+  1.44x for `stream_send_64k` and ~1.1x for compressed lanes; wall ratios
+  vs same-harness references are 1.38x-1.85x for copy-bound connection lanes,
+  with the remaining gaps documented honestly in `docs/C_API.md` and
+  `docs/BENCHMARKS.md`.
+- Connection-layer tests: `tests/conn_extra_test.py` (61 checks: streaming
   compressed takeover/no-context, compression-bomb `max_message` cap, multiple
   messages in one feed, interleaved control frames, invalid UTF-8 across
   fragments, multi-offer/window-bits policy, CSPRNG mask keys, deferred outbox
-  two-phase semantics) and `tests/e2e_transport.py` (16 checks over real
-  loopback TCP and TLS sockets with Python supplying the transport), plus
-  `make conn-extra-test` and `make e2e-transport-test` targets.
+  two-phase semantics, direct inline-arena reuse with queued event detach,
+  direct frame + partial-tail fallback, direct ping/pong/close and close_sent
+  close reply, direct invalid-UTF-8/close errors, 150 KiB streamed roundtrip
+  across the in-place pending compaction threshold, and no-context pmd
+  independent multi-message decode/echo) and `tests/e2e_transport.py`
+  (16 checks over real loopback TCP and TLS sockets with Python supplying the
+  transport), plus `make conn-extra-test` and `make e2e-transport-test`
+  targets.
+- `tests/bench/bench_capi.py` accepts optional `BENCH_RAW_JSON` and
+  `BENCH_RAW_CSV` paths to emit per-sample raw results without changing the
+  sampling loop; `results/bench-capi-env.txt` records CPU, governor, load,
+  benchmark input hash and binary hashes.
 - Autobahn upstream runner attempt: PyPI `autobahntestsuite` 25.10.1 was
   downloaded and installed into a temporary venv, but it is Python 2.7-only
   (syntax-incompatible with Python 3.12); no Python 2 interpreter is present
