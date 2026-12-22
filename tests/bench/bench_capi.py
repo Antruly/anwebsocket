@@ -17,6 +17,7 @@ Lanes:
 Also records host load, median/min latency and Callgrind Ir per operation when
 valgrind/callgrind is available.
 """
+import json
 import os
 import shutil
 import statistics
@@ -179,6 +180,34 @@ def main():
                 ir_skipped = True
             irs[(idx, tool)] = v
     load_end = loadavg()
+
+    raw_json = os.environ.get("BENCH_RAW_JSON", "")
+    if raw_json:
+        payload = {
+            "passes": passes,
+            "rounds": rounds,
+            "pinned_core": 0 if pin else None,
+            "host_load_start": load_start,
+            "host_load_end": load_end,
+            "samples_ns_per_op": {
+                "%d:%s" % (idx, tool): vals
+                for (idx, tool), vals in samples.items()
+            },
+            "ir_per_op": {
+                "%d:%s" % (idx, tool): v
+                for (idx, tool), v in irs.items()
+            },
+        }
+        with open(raw_json, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, sort_keys=True)
+            f.write("\n")
+    raw_csv = os.environ.get("BENCH_RAW_CSV", "")
+    if raw_csv:
+        with open(raw_csv, "w", encoding="utf-8") as f:
+            f.write("workload_idx,tool,sample,ns_per_op\n")
+            for (idx, tool), vals in sorted(samples.items()):
+                for i, v in enumerate(vals):
+                    f.write("%d,%s,%d,%.6f\n" % (idx, tool, i, v))
 
     total = passes * rounds
     print("C ABI microbenchmark: %d passes x %d rounds = %d samples/lane, "
